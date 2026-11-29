@@ -20,6 +20,11 @@ use std::time::Duration;
 
 const MARKER: &str = "__agl_env__";
 
+/// Windows: start a console program without a window (none flashes up
+/// under a GUI app).
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// Credential/config variables worth importing from the login shell.
 const IMPORT_PREFIXES: &[&str] = &[
     "ANTHROPIC_",
@@ -124,8 +129,7 @@ fn registry_path() -> Vec<PathBuf> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        // CREATE_NO_WINDOW: no console flashes up under a GUI app.
-        .creation_flags(0x0800_0000)
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     else {
         return Vec::new();
@@ -302,7 +306,14 @@ pub fn path_var() -> std::ffi::OsString {
 }
 
 /// Apply the agent environment to a command.
+///
+/// On Windows it also starts without a console window: a GUI host (CodeAny)
+/// has no console, so each console program it starts (an agent, a `.cmd`
+/// shim, `--version`) would open its own. The agent's own children share
+/// the hidden console, so they stay out of sight too.
 pub fn apply(cmd: &mut tokio::process::Command) {
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.env("PATH", path_var());
     for (k, v) in &get().vars {
         cmd.env(k, v);
