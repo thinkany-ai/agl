@@ -462,8 +462,9 @@ How to use this in a product: [discovery.md](discovery.md).
 | `available`, `path`, `version` | The executable agl runs (`extra_paths`, then the login-shell PATH; `AGL_<ID>_BIN` overrides) and the first line of `--version` |
 | `status` | `ready`, `desktop-only` (no CLI, but its macOS desktop app is installed), `not-found` |
 | `desktop_app` | The desktop app that ships the agent, e.g. `/Applications/Cursor.app` |
-| `install.source` | How the found binary was installed: `npm` (with `package`, `prefix`), `bun`, `brew`, `native` (self-updating install), `app-bundle` (the Codex inside Codex.app/ChatGPT.app, updated with the app; from 0.3.11 also the `Contents/Resources/codex-cli` layout of current apps), `unknown` |
-| `install.install_command` / `update_command` | A shell command for a missing / installed agent, e.g. `npm install --global --prefix '<prefix>' @openai/codex@latest`. Show it to the user to confirm; agl never runs it. |
+| `install.source` | How the found binary was installed: `npm` (with `package`, `prefix`), `bun`, `brew`, `native` (self-updating install), `app-bundle` (the Codex inside Codex.app/ChatGPT.app, updated with the app; from 0.3.11 also the `Contents/Resources/codex-cli` layout of current apps), `winget` (0.3.24), `unknown` |
+| `install.install_command` / `update_command` | A shell command for a missing / installed agent, e.g. `npm install --global --prefix '<prefix>' @openai/codex@latest`. Show it to the user to confirm; agl never runs it. From 0.3.24 the commands fit the machine: POSIX shell on macOS and Linux, PowerShell on Windows (the vendor's PowerShell installer, WinGet, or `npm.cmd`); an agent with no installer for the platform has only `guide`. |
+| `install.uninstall_command` | From 0.3.24: the command that removes an installed agent (`npm`, `bun`, `brew`, `winget`, and Claude Code's native install). Absent where agl knows no documented removal. |
 | `install.guide` | The agent's install docs |
 | `capabilities` | From agl 0.3.6: what the agent can do beyond code on this machine — `image_generation` (Codex with its `image_generation` feature on), `browser` (Codex `browser_use`), `computer_use` (Codex `computer_use`, from 0.3.7), `web_search` (Claude Code). From 0.3.11, `browser` and `computer_use` also need their plugin (`browser`/`chrome`, `computer-use`) enabled and installed in CODEX_HOME: the Codex desktop app installs them, so a CLI-only machine reports neither. A capability means the tool is loaded, not that macOS granted Screen Recording / Accessibility. Omitted when none or unknown (custom agents). A hub can offer matching actions, e.g. image generation only where an agent reports it. |
 | `latest_version`, `update` | Only with `check_updates: true` (`agl agents --check-updates`): the newest published version (npm, GitHub releases, the vendor's channel) and `available`, `current` or `unknown`. Unparseable versions are `unknown`, never `current`. Takes a few seconds and goes through the user's proxy. |
@@ -501,7 +502,12 @@ if any.
 before everything else, and put first on the PATH agents, `exec` and
 `--version` probes run with. Entries are absolute or `~/…`; others are
 ignored. The search order is `AGL_<ID>_BIN`, then `extra_paths`, the login
-shell's PATH, the daemon's own PATH, and common install directories. The
+shell's PATH, the daemon's own PATH, and common install directories. On
+Windows (0.3.24) the registry's machine and user PATH stand in for the login
+shell, so `env.reload` sees a CLI installed since the daemon started; a
+command without an extension is looked up as `.exe`, `.cmd`, then `.bat`;
+and the install directories are `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`,
+WinGet's `Links` and `%APPDATA%\npm`. The
 daemon reads it at start, on `hub.reload` and on `env.reload`.
 
 Environment variables:

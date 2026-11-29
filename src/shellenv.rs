@@ -6,8 +6,11 @@
 //! shell once (interactive first: `-lc` skips `.zshrc`) and merge its PATH
 //! and an allowlist of credential variables into what children get.
 //!
+//! Windows has no login shell: the PATH comes from the registry (what a new
+//! terminal would get), so an install is seen without restarting the daemon.
+//!
 //! The config's `extra_paths` go in front of all of that. `reload` asks the
-//! login shell again, e.g. after an app installed a CLI.
+//! login shell (or the registry) again, e.g. after an app installed a CLI.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -57,6 +60,23 @@ static RESOLVING: Mutex<()> = Mutex::new(());
 /// `extra_paths` from the config, searched before everything else.
 static EXTRA_PATHS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
 
+/// A child's stdout, waiting at most 5s: a profile that blocks must not hang
+/// the daemon.
+fn bounded_output(mut child: std::process::Child) -> Option<Vec<u8>> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    child.wait_with_output().ok().map(|out| out.stdout)
+}
+
 fn login_shell_env() -> Option<HashMap<String, String>> {
     if cfg!(windows) || std::env::var_os("AGL_NO_LOGIN_SHELL").is_some() {
         return None;
@@ -64,7 +84,7 @@ fn login_shell_env() -> Option<HashMap<String, String>> {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let script = format!("printf '%s\\n' '{MARKER}'; env -0");
     for flag in ["-lic", "-lc"] {
-        let Ok(mut child) = Command::new(&shell)
+        let Ok(child) = Command::new(&shell)
             .args([flag, &script])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -73,20 +93,8 @@ fn login_shell_env() -> Option<HashMap<String, String>> {
         else {
             continue;
         };
-        // Bounded: a profile that blocks must not hang the daemon.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
-                _ => {
-                    let _ = child.kill();
-                    break;
-                }
-            }
-        }
-        let Ok(out) = child.wait_with_output() else { continue };
-        let text = String::from_utf8_lossy(&out.stdout);
+        let Some(out) = bounded_output(child) else { continue };
+        let text = String::from_utf8_lossy(&out);
         let Some(idx) = text.find(MARKER) else { continue };
         let body = &text[idx + MARKER.len()..];
         let vars: HashMap<String, String> = body
@@ -102,8 +110,56 @@ fn login_shell_env() -> Option<HashMap<String, String>> {
     None
 }
 
+/// The machine's and the user's PATH as the registry has them now; this
+/// process's copy dates from when it started.
+#[cfg(windows)]
+fn registry_path() -> Vec<PathBuf> {
+    use std::os::windows::process::CommandExt;
+    if std::env::var_os("AGL_NO_LOGIN_SHELL").is_some() {
+        return Vec::new();
+    }
+    let script = "[Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User')";
+    let Ok(child) = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        // CREATE_NO_WINDOW: no console flashes up under a GUI app.
+        .creation_flags(0x0800_0000)
+        .spawn()
+    else {
+        return Vec::new();
+    };
+    let Some(out) = bounded_output(child) else { return Vec::new() };
+    std::env::split_paths(String::from_utf8_lossy(&out).trim()).collect()
+}
+
+#[cfg(not(windows))]
+fn registry_path() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// Where Windows installers put agent CLIs, whether or not the PATH has
+/// them yet.
+fn windows_dirs() -> Vec<PathBuf> {
+    let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    let mut v = Vec::new();
+    v.extend(var("CODEX_INSTALL_DIR"));
+    if let Some(local) = var("LOCALAPPDATA") {
+        v.push(local.join("Programs").join("OpenAI").join("Codex").join("bin"));
+        v.push(local.join("Microsoft").join("WinGet").join("Links"));
+    }
+    if let Some(roaming) = var("APPDATA") {
+        v.push(roaming.join("npm"));
+    }
+    v
+}
+
 fn extra_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
+    if cfg!(windows) {
+        v.extend(windows_dirs());
+    }
     if let Some(home) = dirs::home_dir() {
         for d in [
             ".local/bin",
@@ -141,8 +197,10 @@ fn extra_dirs() -> Vec<PathBuf> {
             v.extend(vers);
         }
     }
-    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
-        v.push(PathBuf::from(d));
+    if !cfg!(windows) {
+        for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            v.push(PathBuf::from(d));
+        }
     }
     v
 }
@@ -172,6 +230,9 @@ fn resolve() -> ShellEnv {
         for p in std::env::split_paths(l.get("PATH").map(String::as_str).unwrap_or("")) {
             push(p);
         }
+    }
+    for p in registry_path() {
+        push(p);
     }
     if let Some(p) = std::env::var_os("PATH") {
         for p in std::env::split_paths(&p) {
@@ -306,12 +367,28 @@ fn expand_with(value: &str, lookup: impl Fn(&str) -> Option<String>) -> String {
 
 /// Find an executable on the agent PATH. Skips scripts whose interpreter is
 /// missing (broken pipx/uv shims), which would otherwise fail confusingly.
+/// On Windows a name without an extension is looked up as `.exe`, `.cmd`,
+/// then `.bat`.
 pub fn which(name: &str) -> Option<PathBuf> {
-    if name.contains('/') {
-        let p = PathBuf::from(name);
-        return runnable(&p).then_some(p);
+    which_in(name, &path_entries(), cfg!(windows))
+}
+
+fn which_in(name: &str, dirs: &[PathBuf], windows: bool) -> Option<PathBuf> {
+    let given = Path::new(name);
+    let direct = given.is_absolute() || name.contains('/') || (windows && name.contains('\\'));
+    // npm also writes an extensionless `sh` shim beside `<name>.cmd`, which
+    // Windows cannot start: there a bare name never matches as it is.
+    let candidates = |p: PathBuf| -> Vec<PathBuf> {
+        if windows && p.extension().is_none() {
+            ["exe", "cmd", "bat"].iter().map(|ext| p.with_extension(ext)).collect()
+        } else {
+            vec![p]
+        }
+    };
+    if direct {
+        return candidates(given.to_path_buf()).into_iter().find(|p| runnable(p));
     }
-    path_entries().iter().map(|d| d.join(name)).find(|p| runnable(p))
+    dirs.iter().flat_map(|d| candidates(d.join(name))).find(|p| runnable(p))
 }
 
 fn runnable(p: &Path) -> bool {
@@ -357,6 +434,27 @@ mod tests {
         assert_eq!(expand_with("https://${HOST}/v1", lookup), "https://example.com/v1");
         assert_eq!(expand_with("${MISSING}", lookup), "");
         assert_eq!(expand_with("$${TOKEN} $5 ${1BAD} ${", lookup), "${TOKEN} $5 ${1BAD} ${");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_lookup_tries_executable_extensions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("agl-which-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["codex", "codex.cmd", "claude.exe"] {
+            std::fs::write(dir.join(name), "").unwrap();
+            std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dirs = [dir.clone()];
+        // The extensionless npm shim is skipped for the one Windows can run.
+        assert_eq!(which_in("codex", &dirs, true), Some(dir.join("codex.cmd")));
+        assert_eq!(which_in("claude", &dirs, true), Some(dir.join("claude.exe")));
+        assert_eq!(which_in("codex.cmd", &dirs, true), Some(dir.join("codex.cmd")));
+        assert_eq!(which_in(&dir.join("claude").to_string_lossy(), &[], true), Some(dir.join("claude.exe")));
+        assert_eq!(which_in("codex", &dirs, false), Some(dir.join("codex")));
+        assert_eq!(which_in("claude", &dirs, false), None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

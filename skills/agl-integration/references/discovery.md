@@ -1,8 +1,8 @@
 # Discovering local agents
 
 agl knows where the coding agents on a machine live, which version is
-installed, how each one was installed, and the command that installs or
-updates it. A product can use this for an "installed agents" screen without
+installed, how each one was installed, and the command that installs,
+updates or removes it. A product can use this for an "installed agents" screen without
 writing any detection of its own, and whether or not it also uses agl to
 run the agents.
 
@@ -74,6 +74,7 @@ let agents = agl::agents::detect(&cfg, /* check_updates */ false).await;
     "package": "@openai/codex",
     "prefix": "/Users/you/code/node/npm_global",
     "update_command": "npm install --global --prefix '/Users/you/code/node/npm_global' @openai/codex@latest",
+    "uninstall_command": "npm uninstall --global --prefix '/Users/you/code/node/npm_global' @openai/codex",
     "guide": "https://github.com/openai/codex"
   },
   "latest_version": "0.164.0",
@@ -107,9 +108,10 @@ A missing agent:
 | `features` | What agl can do with it: `warm`, `approvals`, `steer`, `interrupt`, `models`, `effort`, `resume`, and from 0.3.12 the `session.create` launch settings it takes: `extra_args`, `instructions`, `ephemeral`. Base your UI on these. |
 | `status` | `ready`, `desktop-only` (no CLI, but its macOS desktop app is installed, so suggest installing the CLI), or `not-found`. Absent from agl 0.2.0 and earlier; derive it from `available` there. |
 | `desktop_app` | The desktop app that ships the agent, e.g. `/Applications/Cursor.app` |
-| `install.source` | How the found binary was installed. `npm` comes with `package` and `prefix` (the global prefix it lives in, which may not be npm's default). The others are `bun`, `brew`, `native` (a standalone install that updates itself), `app-bundle` (the Codex inside Codex.app or ChatGPT.app, which updates with the app) and `unknown`. |
-| `install.install_command` | For a missing agent: the official installer or `npm install -g …` |
+| `install.source` | How the found binary was installed. `npm` comes with `package` and `prefix` (the global prefix it lives in, which may not be npm's default). The others are `bun`, `brew`, `winget` (0.3.24), `native` (a standalone install that updates itself), `app-bundle` (the Codex inside Codex.app or ChatGPT.app, which updates with the app) and `unknown`. |
+| `install.install_command` | For a missing agent: the official installer or `npm install -g …`. Absent when the agent has no installer for this platform (several have none for Windows): link `install.guide`. |
 | `install.update_command` | For an installed agent: the command that updates this installation in place, e.g. `'<brew>' upgrade gemini-cli` or `'<path>' update`. Absent for `app-bundle`. |
+| `install.uninstall_command` | From agl 0.3.24, for an installed agent: the command that removes this installation, for `npm`, `bun`, `brew`, `winget` and Claude Code's native install. Absent where agl knows no documented removal, rather than a guess. The agent's own settings and sign-in stay. |
 | `install.guide` | The agent's install docs |
 | `latest_version` | Only with `check_updates`: the newest published version, from npm, GitHub releases or the vendor's channel. Absent when agl knows no source (kimi, droid, antigravity, custom agents) or the lookup failed. |
 | `update` | Only with `check_updates`, for installed agents: `available`, `current` or `unknown`. A version agl cannot parse or order is `unknown`, never `current`. |
@@ -126,9 +128,15 @@ protocol.
   "version unconfirmed" instead of claiming the agent is current.
 - For a `desktop-only` or `not-found` agent, show **Install** with
   `install.install_command` and link `install.guide`.
+- Offer **Uninstall** where `install.uninstall_command` is present.
 - **Show the command and let the user confirm it.** Then run it in a
   terminal, or in a shell that has the user's PATH. agl never runs it. After
-  it finishes, list the agents again.
+  it finishes, call `env.reload` and list the agents again.
+- **Commands are per platform** (agl 0.3.24): for a POSIX shell (`sh -c`)
+  on macOS and Linux, for PowerShell (`powershell -NoProfile -Command`) on
+  Windows, where they are the vendor's PowerShell installer, WinGet or
+  `npm.cmd`. A hub that shows a remote machine's commands must run them on
+  that machine.
 - Check for updates on demand (a "Detect" button) or at most every few
   hours, not on every render: each check makes one HTTPS request per agent,
   through the user's proxy (`HTTPS_PROXY` from the login shell).

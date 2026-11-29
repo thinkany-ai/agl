@@ -77,10 +77,16 @@ export interface SessionMeta {
 
 export interface InstallInfo {
   /** For an installed agent. */
-  source?: "npm" | "bun" | "brew" | "native" | "app-bundle" | "unknown";
+  source?: "npm" | "bun" | "brew" | "winget" | "native" | "app-bundle" | "unknown";
   package?: string; prefix?: string;
-  /** Shell commands for the user to confirm; agl never runs them. */
-  install_command?: string; update_command?: string; guide?: string;
+  /**
+   * Commands for the user to confirm; agl never runs them. For a POSIX shell,
+   * and on Windows for PowerShell.
+   */
+  install_command?: string; update_command?: string;
+  /** agl 0.3.24+ */
+  uninstall_command?: string;
+  guide?: string;
 }
 
 export interface AgentInfo {

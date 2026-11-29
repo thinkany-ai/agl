@@ -257,11 +257,13 @@ pub struct AgentInfo {
     pub capabilities: Vec<String>,
 }
 
-/// How an agent is installed or updated. Commands are shell commands for the
-/// user to confirm; agl never runs them.
+/// How an agent is installed, updated or removed. Commands are for the user
+/// to confirm; agl never runs them. They are written for a POSIX shell
+/// (`sh -c`), and on Windows for PowerShell (`powershell -Command`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallInfo {
-    /// For an installed agent: npm | bun | brew | native | app-bundle | unknown.
+    /// For an installed agent: npm | bun | brew | winget | native | app-bundle |
+    /// unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// npm package.
@@ -276,6 +278,10 @@ pub struct InstallInfo {
     /// For an installed agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_command: Option<String>,
+    /// For an installed agent whose removal agl knows (agl 0.3.24+). The
+    /// agent's own settings and sign-in stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uninstall_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide: Option<String>,
 }
