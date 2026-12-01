@@ -15,7 +15,7 @@ use tokio::process::{Child, ChildStdin};
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::{base_command, kill_tree, split_content, spawn_frame_reader, spawn_stderr_tail, track, Decision, DriverMsg, DriverTx, PermissionAsk, SpawnSpec};
-use crate::protocol::AgentEvent;
+use crate::protocol::{now_ms, AgentEvent, BackgroundTask};
 
 /// Read-only tools allowed in `read_only` access (everything else is denied
 /// without asking, `--permission-mode dontAsk`).
@@ -142,7 +142,7 @@ impl ClaudeDriver {
 
         let gen = spec.generation;
         let _ = tx.send((gen, DriverMsg::NativeId(native_id)));
-        let mut state = State { wrote_text: false, limit: spec.tool_output_limit };
+        let mut state = State { wrote_text: false, limit: spec.tool_output_limit, tasks: Vec::new() };
         let (p, w, t2) = (pending.clone(), stdin.clone(), tx.clone());
         let reader = spawn_frame_reader(stdout, move |frame| {
             if frame["type"] == "control_request" {
@@ -239,9 +239,112 @@ impl ClaudeDriver {
 struct State {
     wrote_text: bool,
     limit: usize,
+    /// Background tasks, as Claude Code reported them, oldest first.
+    tasks: Vec<BackgroundTask>,
+}
+
+/// Ended background tasks kept in the list.
+const KEPT_ENDED_TASKS: usize = 20;
+
+/// Claude Code's task type, in agl's words.
+fn task_kind(native: &str) -> String {
+    match native {
+        "local_bash" => "bash".into(),
+        k if k.contains("agent") => "agent".into(),
+        k => k.into(),
+    }
+}
+
+/// Claude Code's task status, in agl's words.
+fn task_status(native: &str) -> String {
+    match native {
+        "running" | "pending" => "running".into(),
+        "completed" => "completed".into(),
+        "failed" => "failed".into(),
+        _ => "stopped".into(),
+    }
 }
 
 impl State {
+    /// The task with `id`, made when Claude Code mentions one not seen yet.
+    fn task(&mut self, id: &str) -> &mut BackgroundTask {
+        let ix = match self.tasks.iter().position(|t| t.id == id) {
+            Some(ix) => ix,
+            None => {
+                self.tasks.push(BackgroundTask { id: id.into(), status: "running".into(), started_at: now_ms(), ..Default::default() });
+                self.tasks.len() - 1
+            }
+        };
+        &mut self.tasks[ix]
+    }
+
+    /// A `system` frame about background tasks; whether it changed any.
+    fn track_task(&mut self, f: &Value) -> bool {
+        let before = self.tasks.clone();
+        let id = f["task_id"].as_str().unwrap_or_default().to_string();
+        let end = |t: &mut BackgroundTask, status: &str| {
+            t.status = task_status(status);
+            if !t.running() && t.ended_at.is_none() {
+                t.ended_at = Some(now_ms());
+            }
+        };
+        match f["subtype"].as_str().unwrap_or("") {
+            "task_started" if !id.is_empty() => {
+                let t = self.task(&id);
+                if let Some(kind) = f["task_type"].as_str() {
+                    t.kind = task_kind(kind);
+                }
+                if let Some(d) = f["description"].as_str() {
+                    t.description = d.into();
+                }
+            }
+            "task_updated" if !id.is_empty() => {
+                let patch = &f["patch"];
+                let t = self.task(&id);
+                if let Some(status) = patch["status"].as_str() {
+                    end(t, status);
+                }
+                if let Some(at) = patch["end_time"].as_u64().filter(|_| !t.running()) {
+                    t.ended_at = Some(at);
+                }
+            }
+            "task_notification" if !id.is_empty() => {
+                let t = self.task(&id);
+                end(t, f["status"].as_str().unwrap_or("completed"));
+                t.summary = f["summary"].as_str().map(String::from).or(t.summary.take());
+                t.output_file = f["output_file"].as_str().map(String::from).or(t.output_file.take());
+            }
+            // The ones running now: any other still marked running is gone.
+            "background_tasks_changed" => {
+                let listed: Vec<&Value> = f["tasks"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+                for l in &listed {
+                    let Some(id) = l["task_id"].as_str() else { continue };
+                    let t = self.task(id);
+                    if let Some(kind) = l["task_type"].as_str() {
+                        t.kind = task_kind(kind);
+                    }
+                    if t.description.is_empty() {
+                        t.description = l["description"].as_str().unwrap_or_default().into();
+                    }
+                }
+                for t in self.tasks.iter_mut().filter(|t| t.running()) {
+                    if !listed.iter().any(|l| l["task_id"].as_str() == Some(t.id.as_str())) {
+                        end(t, "stopped");
+                    }
+                }
+            }
+            _ => return false,
+        }
+        // Running first, then the newest that ended.
+        let mut ended: Vec<BackgroundTask> = self.tasks.iter().filter(|t| !t.running()).cloned().collect();
+        if ended.len() > KEPT_ENDED_TASKS {
+            ended.drain(..ended.len() - KEPT_ENDED_TASKS);
+        }
+        self.tasks.retain(BackgroundTask::running);
+        self.tasks.extend(ended);
+        self.tasks != before
+    }
+
     fn map(&mut self, f: &Value) -> Vec<DriverMsg> {
         let mut out = Vec::new();
         let ev = |e: AgentEvent| DriverMsg::Event(e);
@@ -256,7 +359,11 @@ impl State {
                 Some("api_retry") => out.push(ev(AgentEvent::Retrying {
                     message: f["error"].as_str().or(f["message"].as_str()).unwrap_or("retrying").to_string(),
                 })),
-                _ => {}
+                _ => {
+                    if self.track_task(f) {
+                        out.push(ev(AgentEvent::Tasks { tasks: self.tasks.clone() }));
+                    }
+                }
             },
             "stream_event" if is_root => {
                 let e = &f["event"];
@@ -412,7 +519,7 @@ mod tests {
 
     #[test]
     fn maps_stream_json() {
-        let mut s = State { wrote_text: false, limit: 1024 };
+        let mut s = State { wrote_text: false, limit: 1024, tasks: Vec::new() };
         let delta = json!({"type": "stream_event", "parent_tool_use_id": null, "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}}});
         assert!(matches!(&s.map(&delta)[0], DriverMsg::Event(AgentEvent::TextDelta { text, .. }) if text == "hi"));
 
@@ -437,6 +544,21 @@ mod tests {
         // command the last process left running.
         let notified = json!({"type": "result", "subtype": "success", "is_error": false, "num_turns": 0, "result": "", "origin": {"kind": "task-notification"}});
         assert!(s.map(&notified).is_empty(), "a task notification's result does not end the person's turn");
+
+        // A background command: started, listed, done.
+        let started = json!({"type": "system", "subtype": "task_started", "task_id": "b1", "task_type": "local_bash", "description": "Watch CI"});
+        let out = s.map(&started);
+        assert!(matches!(&out[0], DriverMsg::Event(AgentEvent::Tasks { tasks }) if tasks.len() == 1 && tasks[0].running() && tasks[0].kind == "bash" && tasks[0].description == "Watch CI"));
+        let listed = json!({"type": "system", "subtype": "background_tasks_changed", "tasks": [{"task_id": "b1", "task_type": "local_bash", "description": "Watch CI"}]});
+        assert!(s.map(&listed).is_empty(), "nothing changed");
+        let updated = json!({"type": "system", "subtype": "task_updated", "task_id": "b1", "patch": {"status": "completed", "end_time": 42}});
+        assert!(matches!(&s.map(&updated)[0], DriverMsg::Event(AgentEvent::Tasks { tasks }) if tasks[0].status == "completed" && tasks[0].ended_at == Some(42)));
+        let notified = json!({"type": "system", "subtype": "task_notification", "task_id": "b1", "status": "completed", "summary": "CI passed", "output_file": "/tmp/b1.output"});
+        assert!(matches!(&s.map(&notified)[0], DriverMsg::Event(AgentEvent::Tasks { tasks }) if tasks[0].summary.as_deref() == Some("CI passed")));
+        // One that went without a word: no longer listed, so stopped.
+        s.map(&json!({"type": "system", "subtype": "task_started", "task_id": "b2", "task_type": "local_agent"}));
+        let out = s.map(&json!({"type": "system", "subtype": "background_tasks_changed", "tasks": []}));
+        assert!(matches!(&out[0], DriverMsg::Event(AgentEvent::Tasks { tasks }) if tasks.iter().all(|t| !t.running()) && tasks.iter().any(|t| t.id == "b2" && t.status == "stopped" && t.kind == "agent")));
 
         let done = json!({"type": "result", "is_error": false, "result": "All tests pass."});
         assert!(matches!(&s.map(&done)[0], DriverMsg::TurnDone { text: Some(t), .. } if t == "All tests pass."), "the result text is the final answer");

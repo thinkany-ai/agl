@@ -25,7 +25,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::agents::{self, Decision, Driver, DriverMsg, Protocol, SpawnSpec, API_KEY_VARS};
 use crate::config::{self, Config};
-use crate::protocol::{now_ms, short_id, AgentEvent, EventEnvelope};
+use crate::protocol::{now_ms, short_id, AgentEvent, BackgroundTask, EventEnvelope};
 use crate::shellenv;
 
 pub const ACCESS_LEVELS: &[&str] = &["full", "edit", "ask", "read_only"];
@@ -64,6 +64,10 @@ pub struct SessionMeta {
     /// Permission requests waiting for an answer.
     #[serde(default)]
     pub pending_approvals: usize,
+    /// Background tasks, as last reported (`tasks` event). The session is
+    /// busy while one runs: its process is kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<BackgroundTask>,
     /// The user answered `allow_session`: agl allows the session's later
     /// requests itself until its access changes. Agents' own "for this
     /// session" is narrower (Claude Code asks again for every new command).
@@ -318,12 +322,17 @@ impl Manager {
             m.live = false;
             m.queued = 0;
             m.pending_approvals = 0;
+            // The previous daemon's agent processes, and their tasks, are gone.
+            let stopped = tasks_stopped(&mut m);
             let history = if m.history { load_history(&m.id) } else { VecDeque::new() };
             let last = history.back().map(|e| e.seq).unwrap_or(0).max(m.last_seq);
             let unfinished = unfinished_turns(&history);
             let shared = self.start_actor(m);
             shared.seq.store(last, Ordering::SeqCst);
             *shared.history.lock().unwrap() = history;
+            if let Some(tasks) = stopped {
+                self.emit(&shared, AgentEvent::Tasks { tasks });
+            }
             // The previous daemon died without ending these turns.
             for turn_id in &unfinished {
                 let error = Some(format!("the {} daemon stopped during this turn", crate::brand::get().display_name));
@@ -476,6 +485,7 @@ impl Manager {
             queued: 0,
             live: false,
             pending_approvals: 0,
+            tasks: Vec::new(),
             allow_session: false,
             features: def.features(),
             use_login: false,
@@ -781,9 +791,24 @@ fn check_launch(def: &agents::AgentDef, extra_args: &[String], instructions: Opt
     Ok(())
 }
 
-/// No turn running, starting, waiting on an approval, or queued.
+/// No turn running, starting, waiting on an approval, or queued, and no
+/// background task running (suspending the process would end it).
 pub fn is_idle(m: &SessionMeta) -> bool {
-    !matches!(m.status.as_str(), "running" | "starting" | "waiting") && m.queued == 0
+    !matches!(m.status.as_str(), "running" | "starting" | "waiting") && m.queued == 0 && !m.tasks.iter().any(BackgroundTask::running)
+}
+
+/// The agent process went: its background tasks went with it. The list to
+/// report, when one was still running.
+fn tasks_stopped(m: &mut SessionMeta) -> Option<Vec<BackgroundTask>> {
+    if !m.tasks.iter().any(BackgroundTask::running) {
+        return None;
+    }
+    let now = now_ms();
+    for t in m.tasks.iter_mut().filter(|t| t.running()) {
+        t.status = "stopped".into();
+        t.ended_at = Some(now);
+    }
+    Some(m.tasks.clone())
 }
 
 /// Sessions with a turn running or queued: `(own, elsewhere)` for `origin`. A
@@ -882,7 +907,14 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                 d.shutdown().await;
             }
             permit = None;
-            shared.meta.lock().unwrap().live = false;
+            let stopped = {
+                let mut m = shared.meta.lock().unwrap();
+                m.live = false;
+                tasks_stopped(&mut m)
+            };
+            if let Some(tasks) = stopped {
+                emit!(AgentEvent::Tasks { tasks });
+            }
         };
     }
 
@@ -1024,6 +1056,11 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                             // What the runtime runs; `model` stays what was asked for.
                             shared.meta.lock().unwrap().current_model = Some(m.clone());
                         }
+                        if let AgentEvent::Tasks { tasks } = &e {
+                            let mut m = shared.meta.lock().unwrap();
+                            m.tasks = tasks.clone();
+                            m.last_active_at = now_ms();
+                        }
                         emit!(e);
                     }
                     DriverMsg::NativeId(id) => {
@@ -1134,7 +1171,14 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                     DriverMsg::Exited(reason) => {
                         driver = None;
                         permit = None;
-                        shared.meta.lock().unwrap().live = false;
+                        let stopped = {
+                            let mut m = shared.meta.lock().unwrap();
+                            m.live = false;
+                            tasks_stopped(&mut m)
+                        };
+                        if let Some(tasks) = stopped {
+                            emit!(AgentEvent::Tasks { tasks });
+                        }
                         cancel_approvals(&mgr, &shared, &mut approvals);
                         if let Some(r) = current.take() {
                             let (outcome, error) = if r.aborting.is_some() {

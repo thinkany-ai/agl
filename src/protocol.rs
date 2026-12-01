@@ -155,6 +155,13 @@ pub enum AgentEvent {
     Steered { turn_id: String, into_turn_id: String },
     /// The agent's plan / todo list (ACP `plan`, claude TodoWrite).
     Plan { entries: Value },
+    /// The session's background tasks (claude: shell commands and subagents
+    /// run in the background), sent whole whenever one starts or changes:
+    /// those running, then the ones that ended while this process ran.
+    /// They outlive the turn that started them; the session counts as busy
+    /// while one runs. When the agent process goes, running ones are
+    /// reported `stopped`.
+    Tasks { tasks: Vec<BackgroundTask> },
     /// Native identity / model reported by the runtime.
     Info {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +170,36 @@ pub enum AgentEvent {
         model: Option<String>,
     },
     Error { message: String },
+}
+
+/// A task an agent runs in the background, past the turn that started it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BackgroundTask {
+    pub id: String,
+    /// `bash` (a shell command), `agent` (a subagent), or the runtime's own word.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub description: String,
+    /// running | completed | failed | stopped
+    pub status: String,
+    /// Unix ms.
+    #[serde(default)]
+    pub started_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    /// How it ended, in the runtime's words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Where its output is written, on the agent's machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_file: Option<String>,
+}
+
+impl BackgroundTask {
+    pub fn running(&self) -> bool {
+        self.status == "running"
+    }
 }
 
 /// An image in a tool result, base64-encoded.

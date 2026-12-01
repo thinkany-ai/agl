@@ -50,6 +50,8 @@ export type AgentEvent =
   | { kind: "tool_start"; call_id: string; name: string; input: unknown }
   | { kind: "tool_end"; call_id: string; ok: boolean; output: string; images?: ToolImage[] }
   | { kind: "plan"; entries: unknown }
+  /** agl 0.3.26+: the session's background tasks, whole, on every change. */
+  | { kind: "tasks"; tasks: BackgroundTask[] }
   /** `decided_by`: agl answered it itself (`policy` / `session`); don't ask the user. */
   | { kind: "permission_request"; request_id: string; tool: string; title: string; input: unknown; options: Decision[]; expires_at: number; decided_by?: "policy" | "session" }
   | { kind: "permission_resolved"; request_id: string; decision: Decision; by: "client" | "policy" | "session" | "timeout" | "cancelled" }
@@ -59,6 +61,13 @@ export type AgentEvent =
   | { kind: "turn_ended"; turn_id: string; outcome: "completed" | "failed" | "aborted"; error?: string; usage?: unknown; timing?: Timing; text?: string }
   | { kind: "info"; native_id?: string; model?: string }
   | { kind: "error"; message: string };
+
+/** A task an agent runs in the background, past the turn that started it. */
+export interface BackgroundTask {
+  id: string; kind: "bash" | "agent" | string; description: string;
+  status: "running" | "completed" | "failed" | "stopped";
+  started_at: number; ended_at?: number; summary?: string; output_file?: string;
+}
 
 export interface Timing { warm: boolean; launch_ms: number | null; first_event_ms: number | null; first_text_ms: number | null; total_ms: number }
 
@@ -73,6 +82,8 @@ export interface SessionMeta {
   extra_args?: string[]; instructions?: string; ephemeral?: boolean;
   /** agl 0.3.13+ */
   app_name?: string;
+  /** agl 0.3.26+: background tasks as last reported; the session is busy while one runs. */
+  tasks?: BackgroundTask[];
 }
 
 export interface InstallInfo {
