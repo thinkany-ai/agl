@@ -545,6 +545,7 @@ pub async fn list_models(cfg: &Config, id: &str) -> Result<Value> {
         Protocol::Claude => claude::list_models(&bin).await,
         Protocol::Codex => codex::list_models(&bin).await?,
         Protocol::Acp => acp::list_models(&bin, &d).await?,
+        Protocol::Pi => oneshot::list_pi_models(&bin, &d).await,
         _ => {
             let (args, parse): (&[&str], LineParser) = match d.id.as_str() {
                 "opencode" => (&["models"], |l| {
