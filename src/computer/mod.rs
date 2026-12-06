@@ -132,8 +132,17 @@ mod helper {
     }
 
     /// Actions `computer_steps` runs, and the most it takes.
-    const STEP_TOOLS: &[&str] = &["computer_click", "computer_type", "computer_key", "computer_scroll", "computer_set_value", "computer_action"];
+    const STEP_TOOLS: &[&str] = &[
+        "computer_click",
+        "computer_type",
+        "computer_key",
+        "computer_scroll",
+        "computer_set_value",
+        "computer_action",
+        "computer_wait",
+    ];
     const MAX_STEPS: usize = 7;
+    const MAX_WAIT_MS: u64 = 10_000;
     /// Between two steps: lets the UI take the last one in (a click that opens
     /// a field, then typing into it), as a round trip to the hub used to.
     const BETWEEN_STEPS: Duration = Duration::from_millis(100);
@@ -183,7 +192,34 @@ mod helper {
             }
             let tool = s["tool"].as_str().unwrap_or_default();
             let mut step_args = s.get("args").cloned().unwrap_or(json!({}));
+            if let Some(step_obj) = step_args.as_object_mut() {
+                if !step_obj.contains_key("foreground") {
+                    if let Some(fg) = args.get("foreground").and_then(Value::as_bool) {
+                        step_obj.insert("foreground".into(), json!(fg));
+                    }
+                }
+            }
             step_args["app"] = json!(t.app.bundle_id);
+            if tool == "computer_wait" {
+                let ms = step_args.get("ms").and_then(Value::as_u64).unwrap_or(500).min(MAX_WAIT_MS);
+                let step = super::ui::step_text(tool, None, &step_args).map(|w| format!("{}/{} {w}", i + 1, list.len()));
+                super::ui::busy(operator, &t.app.name, session, turn, step);
+                let mut remaining = ms;
+                while remaining > 0 {
+                    if super::ui::stopped(session, turn) {
+                        failed = Some(format!("step {}: stopped_by_user: the person pressed Stop on their screen", i + 1));
+                        break;
+                    }
+                    let slice = remaining.min(100);
+                    std::thread::sleep(Duration::from_millis(slice));
+                    remaining -= slice;
+                }
+                if failed.is_some() {
+                    break;
+                }
+                done.push(json!(format!("waited {ms}ms")));
+                continue;
+            }
             let name = mac::target_name(states, t, &step_args);
             let step = super::ui::step_text(tool, name.as_deref(), &step_args).map(|w| format!("{}/{} {w}", i + 1, list.len()));
             super::ui::busy(operator, &t.app.name, session, turn, step);

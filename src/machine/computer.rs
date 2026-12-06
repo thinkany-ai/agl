@@ -214,6 +214,8 @@ pub fn definitions() -> Vec<(&'static str, String, Value, Vec<&'static str>)> {
                 "text": {"type": "string"},
                 "element": {"type": "integer", "minimum": 1},
                 "via": {"type": "string", "enum": ["auto", "keys"], "default": "auto", "description": "keys: send key events instead of inserting through accessibility (for fields that ignored the insert)"},
+                "clear": {"type": "boolean", "description": "Select all and clear existing text before typing"},
+                "submit": {"type": "boolean", "description": "Press return after typing"},
                 "foreground": fg,
             })),
             vec!["app", "text"],
@@ -256,7 +258,7 @@ pub fn definitions() -> Vec<(&'static str, String, Value, Vec<&'static str>)> {
         ),
         (
             "computer_steps",
-            "Run several actions on one window in order, each one a step {tool, args} with tool computer_click, computer_type, computer_key, computer_scroll, computer_set_value or computer_action and that tool's arguments (without app). Element numbers all come from state_id; steps stop at the first that fails. Returns the state after them, with `steps` (what each did) and `step_error` when one failed.".into(),
+            "Run several actions on one window in order, each one a step {tool, args} with tool computer_click, computer_type, computer_key, computer_scroll, computer_set_value, computer_action or computer_wait and that tool's arguments (without app). Element numbers all come from state_id; steps stop at the first that fails. Returns the state after them, with `steps` (what each did) and `step_error` when one failed.".into(),
             common(json!({
                 "steps": {"type": "array", "minItems": 1, "maxItems": 7, "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}},
             })),
@@ -441,6 +443,28 @@ impl Computer {
         let mut r = self.request(app.as_deref(), json!({"op": "permissions", "args": {"request": request}})).await?;
         r["app_name"] = json!(app.unwrap_or_else(helper_name));
         Ok(r)
+    }
+
+    /// `computer.resolve {app, installed?}`: resolve an app name, alias, or
+    /// bundle id into `{bundle_id, name, running}` without enumerating every
+    /// running app's accessibility windows.
+    pub async fn resolve(&self, cfg: &Config, origin: &Origin, params: &Value) -> Result<Value> {
+        if let Level::Deny(e) = level(cfg, origin, true) {
+            bail!(e);
+        }
+        let query = params
+            .get("app")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow!("`app` is required"))?;
+        let installed = params.get("installed").and_then(Value::as_bool).unwrap_or(false);
+        let app = app_name(cfg, origin, params.get("app_name").and_then(Value::as_str))?;
+        self.request(
+            app.as_deref(),
+            json!({"op": "resolve", "args": {"app": query, "installed": installed}}),
+        )
+        .await
     }
 
     /// Sends each screenshot of `r` the way the caller asked (images.rs).

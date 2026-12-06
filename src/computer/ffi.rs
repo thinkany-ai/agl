@@ -132,6 +132,24 @@ extern "C" {
     pub fn CFBundleCreate(alloc: CFTypeRef, url: CFTypeRef) -> CFTypeRef;
     pub fn CFBundleGetIdentifier(b: CFTypeRef) -> CFStringRef;
     pub fn CFBundleGetValueForInfoDictionaryKey(b: CFTypeRef, key: CFStringRef) -> CFTypeRef;
+    pub fn CFDataCreate(alloc: CFTypeRef, bytes: *const u8, length: CFIndex) -> CFTypeRef;
+    pub fn CFDataCreateMutable(alloc: CFTypeRef, capacity: CFIndex) -> CFTypeRef;
+    pub fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
+    pub fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
+}
+
+#[link(name = "ImageIO", kind = "framework")]
+extern "C" {
+    pub static kCGImageSourceCreateThumbnailFromImageAlways: CFStringRef;
+    pub static kCGImageSourceCreateThumbnailWithTransform: CFStringRef;
+    pub static kCGImageSourceThumbnailMaxPixelSize: CFStringRef;
+    pub static kCGImageDestinationLossyCompressionQuality: CFStringRef;
+
+    pub fn CGImageSourceCreateWithData(data: CFTypeRef, options: CFDictionaryRef) -> CFTypeRef;
+    pub fn CGImageSourceCreateThumbnailAtIndex(isrc: CFTypeRef, index: usize, options: CFDictionaryRef) -> CFTypeRef;
+    pub fn CGImageDestinationCreateWithData(data: CFTypeRef, ty: CFStringRef, count: usize, options: CFDictionaryRef) -> CFTypeRef;
+    pub fn CGImageDestinationAddImage(idst: CFTypeRef, image: CFTypeRef, properties: CFDictionaryRef);
+    pub fn CGImageDestinationFinalize(idst: CFTypeRef) -> bool;
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]

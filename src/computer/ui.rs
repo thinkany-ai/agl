@@ -164,7 +164,12 @@ pub fn step_text(tool: &str, name: Option<&str>, args: &serde_json::Value) -> Op
             Some(t) => format!("{}{}", if zh { "输入" } else { "Typing " }, quoted(&short(t))),
             None => (if zh { "输入文字" } else { "Typing" }).into(),
         },
-        "computer_key" => format!("{}{}", if zh { "按 " } else { "Pressing " }, args.get("keys").and_then(|v| v.as_str()).unwrap_or_default()),
+        "computer_key" => format!(
+            "{}{}",
+            if zh { "按 " } else { "Pressing " },
+            args.get("keys").or_else(|| args.get("key")).and_then(|v| v.as_str()).unwrap_or_default()
+        ),
+        "computer_wait" => (if zh { "等待页面加载" } else { "Waiting" }).into(),
         "computer_scroll" => (if zh { "滚动" } else { "Scrolling" }).into(),
         "computer_drag" => (if zh { "拖动" } else { "Dragging" }).into(),
         "computer_set_value" => format!("{}{}", if zh { "设置" } else { "Setting " }, quoted(name.unwrap_or(""))),

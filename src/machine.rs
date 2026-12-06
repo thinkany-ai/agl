@@ -53,6 +53,7 @@ impl Runtime {
         }
         match method {
             "computer.permissions" => return self.computer.permissions(cfg, origin, &params).await,
+            "computer.resolve" => return self.computer.resolve(cfg, origin, &params).await,
             "computer.stop" => return Ok(self.computer.stop(origin, &params)),
             "computer.reset" => return Ok(self.computer.reset(origin, &params)),
             _ => {}

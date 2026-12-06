@@ -23,6 +23,9 @@ const MAX_VISITED: usize = 20_000;
 const MAX_DEPTH: usize = 60;
 const MAX_TREE_BYTES: usize = 96 * 1024;
 const MAX_TEXT: usize = 200;
+const MAX_TEXTAREA_TEXT: usize = 400;
+const TEXTAREA_HEAD: usize = 120;
+const TEXTAREA_TAIL: usize = 260;
 
 // ---------- permissions ----------
 
@@ -473,6 +476,41 @@ fn clip(s: &str) -> String {
     format!("{}…", s.chars().take(MAX_TEXT).collect::<String>().replace('"', "\\\""))
 }
 
+/// Collapses long runs of blank lines (common in terminal `AXTextArea` buffers)
+/// and keeps both head and tail when over `MAX_TEXTAREA_TEXT`, so the latest
+/// output and bottom prompt remain visible without an extra screenshot read.
+fn clip_multiline(s: &str) -> String {
+    let normalized = s.replace("\r\n", "\n").replace('\r', "");
+    let mut collapsed = String::with_capacity(normalized.len().min(MAX_TEXTAREA_TEXT * 2));
+    let mut blank_run = 0usize;
+    let mut saw_content = false;
+    for line in normalized.split('\n') {
+        if line.trim().is_empty() {
+            if saw_content {
+                blank_run += 1;
+            }
+            continue;
+        }
+        if saw_content {
+            collapsed.push('\n');
+            if blank_run > 0 {
+                collapsed.push('\n');
+            }
+        }
+        blank_run = 0;
+        saw_content = true;
+        collapsed.push_str(line.trim_end());
+    }
+    let escaped = collapsed.replace('\n', "\\n").replace('"', "\\\"");
+    let count = escaped.chars().count();
+    if count <= MAX_TEXTAREA_TEXT {
+        return escaped;
+    }
+    let head: String = escaped.chars().take(TEXTAREA_HEAD).collect();
+    let tail: String = escaped.chars().skip(count.saturating_sub(TEXTAREA_TAIL)).collect();
+    format!("{head} … {tail}")
+}
+
 fn intersects(a: &CGRect, b: &CGRect) -> bool {
     a.origin.x < b.origin.x + b.size.width && b.origin.x < a.origin.x + a.size.width && a.origin.y < b.origin.y + b.size.height && b.origin.y < a.origin.y + a.size.height
 }
@@ -554,7 +592,8 @@ impl Walk<'_> {
                 }
                 (Some(s), false, _) if is_text => line.push_str(&format!(" \"{}\"", clip(s))),
                 (Some(s), false, _) if Some(s) != label.as_ref() && (!s.is_empty() || matches!(role.as_str(), "AXTextField" | "AXTextArea" | "AXComboBox")) => {
-                    line.push_str(&format!(" value=\"{}\"", clip(s)))
+                    let formatted = if role == "AXTextArea" { clip_multiline(s) } else { clip(s) };
+                    line.push_str(&format!(" value=\"{formatted}\""))
                 }
                 _ => {}
             }
@@ -606,29 +645,71 @@ fn pick_window(app: &Cf, id: Option<u32>) -> Result<Cf> {
     wins.into_iter().next().ok_or_else(|| anyhow!("the app has no window on this Space; open one (computer_open_app) or switch to it"))
 }
 
+/// Resizes image bytes in memory to at most `max_edge` on the long edge and
+/// encodes as JPEG using macOS ImageIO (no external `sips` subprocess).
+fn resize_jpeg_in_memory(input: &[u8], max_edge: u32, quality: f64) -> Option<(Vec<u8>, u32, u32)> {
+    // SAFETY: CoreFoundation and ImageIO objects are retained/released via `Cf`.
+    unsafe {
+        let cf_in = Cf::owned(CFDataCreate(std::ptr::null(), input.as_ptr(), input.len() as CFIndex))?;
+        let src = Cf::owned(CGImageSourceCreateWithData(cf_in.0, std::ptr::null()))?;
+        let max_px = Cf::f64(max_edge as f64);
+        let thumb_opts = Cf::dict(&[
+            (kCGImageSourceCreateThumbnailFromImageAlways, kCFBooleanTrue),
+            (kCGImageSourceCreateThumbnailWithTransform, kCFBooleanTrue),
+            (kCGImageSourceThumbnailMaxPixelSize, max_px.0),
+        ]);
+        let img = Cf::owned(CGImageSourceCreateThumbnailAtIndex(src.0, 0, thumb_opts.0))?;
+        let out_data = Cf::owned(CFDataCreateMutable(std::ptr::null(), 0))?;
+        let uti = Cf::str("public.jpeg");
+        let dst = Cf::owned(CGImageDestinationCreateWithData(out_data.0, uti.0, 1, std::ptr::null()))?;
+        let q = Cf::f64(quality);
+        let enc_opts = Cf::dict(&[(kCGImageDestinationLossyCompressionQuality, q.0)]);
+        CGImageDestinationAddImage(dst.0, img.0, enc_opts.0);
+        if !CGImageDestinationFinalize(dst.0) {
+            return None;
+        }
+        let len = CFDataGetLength(out_data.0);
+        let ptr = CFDataGetBytePtr(out_data.0);
+        if len <= 0 || ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+        let (jw, jh) = jpeg_size(&bytes)?;
+        Some((bytes, jw, jh))
+    }
+}
+
 /// Captures window `id` as a JPEG no longer than MAX_IMAGE_EDGE.
 fn capture(id: u32) -> Result<(Vec<u8>, u32, u32)> {
     let dir = std::env::temp_dir().join(format!("agl-cu-{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir)?;
     let res = (|| {
-        let png = dir.join("w.png");
+        let raw = dir.join("w.jpg");
         let st = std::process::Command::new("/usr/sbin/screencapture")
-            .args(["-x", "-o", "-t", "png", &format!("-l{id}")])
-            .arg(&png)
+            .args(["-x", "-o", "-t", "jpg", &format!("-l{id}")])
+            .arg(&raw)
             .output()
             .context("screencapture")?;
-        if !png.is_file() {
+        if !raw.is_file() {
             bail!("screencapture failed: {}", String::from_utf8_lossy(&st.stderr).trim());
         }
-        let bytes = std::fs::read(&png)?;
-        let (w, h) = png_size(&bytes).context("unreadable screenshot")?;
-        let jpg = dir.join("w.jpg");
-        let mut cmd = std::process::Command::new("/usr/bin/sips");
-        cmd.args(["-s", "format", "jpeg", "-s", "formatOptions", "70"]);
-        if w.max(h) > MAX_IMAGE_EDGE {
-            cmd.args(["-Z", &MAX_IMAGE_EDGE.to_string()]);
+        let bytes = std::fs::read(&raw)?;
+        let (w, h) = jpeg_size(&bytes).context("unreadable screenshot")?;
+        if w.max(h) <= MAX_IMAGE_EDGE {
+            return Ok((bytes, w, h));
         }
-        let out = cmd.arg(&png).arg("--out").arg(&jpg).output().context("sips")?;
+        if let Some(resized) = resize_jpeg_in_memory(&bytes, MAX_IMAGE_EDGE, 0.72) {
+            return Ok(resized);
+        }
+        // Fallback to `sips` if ImageIO thumbnailing fails unexpectedly.
+        let jpg = dir.join("w-resized.jpg");
+        let out = std::process::Command::new("/usr/bin/sips")
+            .args(["-s", "format", "jpeg", "-s", "formatOptions", "70", "-Z", &MAX_IMAGE_EDGE.to_string()])
+            .arg(&raw)
+            .arg("--out")
+            .arg(&jpg)
+            .output()
+            .context("sips")?;
         if !jpg.is_file() {
             bail!("converting the screenshot failed: {}", String::from_utf8_lossy(&out.stderr).trim());
         }
@@ -640,6 +721,7 @@ fn capture(id: u32) -> Result<(Vec<u8>, u32, u32)> {
     res
 }
 
+#[allow(dead_code)]
 pub fn png_size(b: &[u8]) -> Option<(u32, u32)> {
     if b.len() < 24 || &b[..8] != b"\x89PNG\r\n\x1a\n" {
         return None;
@@ -832,9 +914,46 @@ fn focused_pid() -> Option<i32> {
     attr(&system_wide(), "AXFocusedApplication").and_then(|a| pid_of(&a))
 }
 
-/// The app whose window is topmost at `at`, at any level (menus, Spotlight,
-/// alerts), leaving out this helper's own outline and panel.
-fn pid_at(at: CGPoint) -> Option<i32> {
+fn running_app(pid: i32) -> Option<objc2::rc::Retained<objc2_app_kit::NSRunningApplication>> {
+    use objc2::{msg_send, ClassType};
+    // SAFETY: `+[NSRunningApplication runningApplicationWithProcessIdentifier:]`
+    // takes a `pid_t` (`i32`) and returns a nullable `NSRunningApplication`.
+    unsafe { msg_send![objc2_app_kit::NSRunningApplication::class(), runningApplicationWithProcessIdentifier: pid] }
+}
+
+/// Whether `pid` is currently the active frontmost application.
+/// Prefers `AXFocusedApplication` (which also catches Spotlight and non-activating
+/// panels that take keyboard focus), falling back to `NSRunningApplication.isActive`
+/// when `AXFocusedApplication` fails (e.g. CEF/Qt apps returning `kAXErrorCannotComplete`).
+fn is_frontmost(pid: i32) -> bool {
+    match focused_pid() {
+        Some(focused) => focused == pid,
+        None => running_app(pid).is_some_and(|app| app.isActive()),
+    }
+}
+
+/// Window hit-test info from the window server.
+struct HitWindow {
+    pid: i32,
+    owner: String,
+    name: String,
+    layer: i64,
+}
+
+/// System overlay windows that span the screen at a higher window level with
+/// `alpha == 1.0` while passing clicks straight through to normal windows below
+/// (notably macOS Dock's full-screen `layer=20` host window).
+fn is_non_blocking_overlay(target_pid: i32, pid: i32, layer: i64, name: &str, bundle_id: Option<&str>) -> bool {
+    pid != target_pid
+        && layer == 20
+        && bundle_id.is_some_and(|b| b.eq_ignore_ascii_case("com.apple.dock"))
+        && (name == "Dock" || name.is_empty())
+}
+
+/// The topmost window at `at` (menus, Spotlight, alerts, ordinary windows),
+/// leaving out this helper's own outline/panel and macOS's click-through Dock
+/// overlay window.
+fn window_at(target_pid: i32, at: CGPoint) -> Option<HitWindow> {
     let me = std::process::id() as i32;
     // SAFETY: the copied array is owned; dictionary values are borrowed.
     unsafe {
@@ -850,7 +969,19 @@ fn pid_at(at: CGPoint) -> Option<i32> {
                 return None;
             }
             let inside = at.x >= r.origin.x && at.x < r.origin.x + r.size.width && at.y >= r.origin.y && at.y < r.origin.y + r.size.height;
-            inside.then_some(pid)
+            if !inside {
+                return None;
+            }
+            let layer = number(CFDictionaryGetValue(d, kCGWindowLayer)).unwrap_or(0.0) as i64;
+            let name = string(CFDictionaryGetValue(d, kCGWindowName)).unwrap_or_default();
+            if layer == 20 && pid != target_pid {
+                let bundle = bundle_for_pid(pid).map(|(b, _)| b);
+                if is_non_blocking_overlay(target_pid, pid, layer, &name, bundle.as_deref()) {
+                    return None;
+                }
+            }
+            let owner = string(CFDictionaryGetValue(d, kCGWindowOwnerName)).unwrap_or_default();
+            Some(HitWindow { pid, owner, name, layer })
         })
     }
 }
@@ -859,10 +990,15 @@ fn pid_at(at: CGPoint) -> Option<i32> {
 /// the real input stream goes to whatever is there (a blocked app, System
 /// Settings, the Stop panel).
 fn own_point(pid: i32, at: CGPoint) -> Result<()> {
-    if pid_at(at) != Some(pid) {
-        bail!("not_target: another window is at ({:.0}, {:.0}); nothing was done", at.x, at.y);
+    match window_at(pid, at) {
+        Some(w) if w.pid == pid => Ok(()),
+        Some(w) => {
+            let label = if w.owner.is_empty() { format!("pid {}", w.pid) } else { format!("{}, pid {}", w.owner, w.pid) };
+            let title = if w.name.is_empty() { String::new() } else { format!(", {:?}", w.name) };
+            bail!("not_target: another window ({label}, layer {}{title}) is at ({:.0}, {:.0}); nothing was done", w.layer, at.x, at.y);
+        }
+        None => bail!("not_target: no window is at ({:.0}, {:.0}); nothing was done", at.x, at.y),
     }
-    Ok(())
 }
 
 fn post(ev: &Cf, pid: i32, foreground: bool) {
@@ -872,7 +1008,7 @@ fn post(ev: &Cf, pid: i32, foreground: bool) {
             // The real input stream reaches whatever is in front: once that
             // is not the target (a shortcut switched apps, Spotlight
             // opened), nothing more is sent.
-            if FOREGROUND_LOST.load(std::sync::atomic::Ordering::SeqCst) || focused_pid() != Some(pid) {
+            if FOREGROUND_LOST.load(std::sync::atomic::Ordering::SeqCst) || !is_frontmost(pid) {
                 FOREGROUND_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
                 return;
             }
@@ -886,13 +1022,37 @@ fn post(ev: &Cf, pid: i32, foreground: bool) {
 
 /// Brings the app and its window to the front (only when asked to).
 fn activate(t: &Target, win: Option<&Cf>) {
+    if is_frontmost(t.app.pid) {
+        if let Some(w) = win {
+            let _ = perform(w, "AXRaise");
+        }
+        return;
+    }
+    #[allow(deprecated)]
+    if let Some(running) = running_app(t.app.pid) {
+        let _ = running.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::ActivateIgnoringOtherApps);
+    }
     let app = app_element(t.app.pid);
     let _ = set_attr(&app, "AXFrontmost", unsafe { kCFBooleanTrue });
     if let Some(w) = win {
         let _ = perform(w, "AXRaise");
         let _ = set_attr(w, "AXMain", unsafe { kCFBooleanTrue });
     }
-    std::thread::sleep(Duration::from_millis(200));
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut tried_open = false;
+    while Instant::now() < deadline {
+        if is_frontmost(t.app.pid) {
+            std::thread::sleep(Duration::from_millis(40));
+            return;
+        }
+        if !tried_open && deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(280) {
+            tried_open = true;
+            let _ = std::process::Command::new("/usr/bin/open")
+                .args(["-b", &t.app.bundle_id])
+                .status();
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn mouse_click(pid: i32, at: CGPoint, button: &str, count: u32, foreground: bool) -> Result<()> {
@@ -928,18 +1088,22 @@ fn mouse_click(pid: i32, at: CGPoint, button: &str, count: u32, foreground: bool
 
 fn type_keys(pid: i32, text: &str, foreground: bool) {
     let src = source();
-    let units: Vec<u16> = text.encode_utf16().collect();
-    for chunk in units.chunks(16) {
-        // SAFETY: +1 events; chunk outlives the calls.
+    let mut buf = [0u16; 2];
+    // Send one Unicode scalar per key event: Chromium/CEF/Electron apps drop
+    // multi-character `CGEventKeyboardSetUnicodeString` chunks, and iterating
+    // `chars()` also avoids splitting UTF-16 surrogate pairs.
+    for ch in text.chars() {
+        let units = ch.encode_utf16(&mut buf);
+        // SAFETY: +1 events; `units` outlives the calls.
         unsafe {
             let d = Cf(CGEventCreateKeyboardEvent(src.0, 0, true));
-            CGEventKeyboardSetUnicodeString(d.0, chunk.len(), chunk.as_ptr());
+            CGEventKeyboardSetUnicodeString(d.0, units.len(), units.as_ptr());
             post(&d, pid, foreground);
             let u = Cf(CGEventCreateKeyboardEvent(src.0, 0, false));
-            CGEventKeyboardSetUnicodeString(u.0, chunk.len(), chunk.as_ptr());
+            CGEventKeyboardSetUnicodeString(u.0, units.len(), units.as_ptr());
             post(&u, pid, foreground);
         }
-        std::thread::sleep(Duration::from_millis(15));
+        std::thread::sleep(Duration::from_millis(8));
     }
 }
 
@@ -1197,7 +1361,11 @@ fn act_inner(states: &mut States, t: &Target, tool: &str, args: &Value, before_f
     match tool {
         "computer_click" => {
             let button = args.get("button").and_then(Value::as_str).unwrap_or("left");
-            let count = args.get("count").and_then(Value::as_u64).unwrap_or(1) as u32;
+            let count = args
+                .get("count")
+                .or_else(|| args.get("clicks"))
+                .and_then(Value::as_u64)
+                .unwrap_or_else(|| if flag(args, "double") { 2 } else { 1 }) as u32;
             let (el, at) = locate(states, t, args)?;
             if !fg {
                 if let Some(el) = &el {
@@ -1233,35 +1401,122 @@ fn act_inner(states: &mut States, t: &Target, tool: &str, args: &Value, before_f
         }
         "computer_type" => {
             let text = args.get("text").and_then(Value::as_str).ok_or_else(|| anyhow!("`text` is required"))?;
-            let target = match args.get("element").and_then(Value::as_u64) {
-                Some(n) => {
-                    let (el, _) = states.element(t, n)?;
-                    let e = set_attr(el, "AXFocused", unsafe { kCFBooleanTrue });
-                    if e == kAXErrorInvalidUIElement {
-                        return Err(ax_err(e));
-                    }
-                    Some(el.clone())
-                }
-                None => attr(&app_element(pid), "AXFocusedUIElement"),
-            };
             let via_keys = args.get("via").and_then(Value::as_str) == Some("keys");
-            if let (Some(el), false, false) = (&target, via_keys, fg) {
-                if settable(el, "AXSelectedText") {
-                    let s = Cf::str(text);
-                    if set_attr(el, "AXSelectedText", s.0) == kAXErrorSuccess {
-                        return Ok("inserted the text at the cursor (accessibility); if the app ignored it, retry with via: \"keys\"".into());
+            let clear = flag(args, "clear");
+            let submit = flag(args, "submit");
+            let elem_target = match args.get("element").and_then(Value::as_u64) {
+                Some(n) => {
+                    let (el, rect) = states.element(t, n)?;
+                    Some((el.clone(), rect.or_else(|| frame(el))))
+                }
+                None => None,
+            };
+
+            if !via_keys && !fg {
+                let target = match &elem_target {
+                    Some((el, _)) => {
+                        let e = set_attr(el, "AXFocused", unsafe { kCFBooleanTrue });
+                        if e == kAXErrorInvalidUIElement {
+                            return Err(ax_err(e));
+                        }
+                        Some(el.clone())
+                    }
+                    None => attr(&app_element(pid), "AXFocusedUIElement"),
+                };
+                if let Some(el) = &target {
+                    let inserted = if clear && settable(el, "AXValue") {
+                        let s = Cf::str(text);
+                        set_attr(el, "AXValue", s.0) == kAXErrorSuccess
+                    } else if settable(el, "AXSelectedText") && (!clear || select_all_text(pid)) {
+                        let s = Cf::str(text);
+                        set_attr(el, "AXSelectedText", s.0) == kAXErrorSuccess
+                    } else {
+                        false
+                    };
+                    if inserted {
+                        if submit {
+                            std::thread::sleep(Duration::from_millis(50));
+                            if let Ok(combos) = keys::parse("return") {
+                                for c in &combos {
+                                    press_combo(pid, c, false);
+                                }
+                            }
+                            return Ok(format!(
+                                "{} (accessibility) and pressed return",
+                                if clear { "replaced the text" } else { "inserted the text at the cursor" }
+                            ));
+                        }
+                        return Ok(format!(
+                            "{} (accessibility); if the app ignored it, retry with via: \"keys\"",
+                            if clear { "replaced the text" } else { "inserted the text at the cursor" }
+                        ));
                     }
                 }
             }
+
             if fg {
                 before_foreground()?;
                 activate(t, win.as_ref());
             }
+
+            // Focus target element *after* activating the window so foreground
+            // activation doesn't revert first-responder focus (e.g. split panes).
+            // Fall back to clicking the element center if AXFocused fails or didn't stick.
+            if let Some((el, rect)) = &elem_target {
+                let e = set_attr(el, "AXFocused", unsafe { kCFBooleanTrue });
+                if e == kAXErrorInvalidUIElement {
+                    return Err(ax_err(e));
+                }
+                let focused_ok = e == kAXErrorSuccess
+                    && (attr(el, "AXFocused").and_then(|v| boolean(v.0)) == Some(true)
+                        || attr(&app_element(pid), "AXFocusedUIElement")
+                            .is_some_and(|f| unsafe { CFEqual(f.0, el.0) } != 0));
+                if fg && !focused_ok {
+                    if let Some(r) = rect {
+                        mouse_click(pid, center(*r), "left", 1, true)?;
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                }
+            }
+
+            if clear {
+                if !fg && select_all_text(pid) {
+                    if let Ok(combos) = keys::parse("delete") {
+                        for c in &combos {
+                            press_combo(pid, c, false);
+                        }
+                    }
+                } else if let Ok(combos) = keys::parse("cmd+a delete") {
+                    for c in &combos {
+                        press_combo(pid, c, fg);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+
             type_keys(pid, text, fg);
-            Ok(format!("typed {} characters as key events{}", text.chars().count(), if fg { " (foreground)" } else { "" }))
+            if submit {
+                std::thread::sleep(Duration::from_millis(50));
+                if let Ok(combos) = keys::parse("return") {
+                    for c in &combos {
+                        press_combo(pid, c, fg);
+                    }
+                }
+            }
+            Ok(format!(
+                "{}typed {} characters as key events{}{}",
+                if clear { "cleared and " } else { "" },
+                text.chars().count(),
+                if submit { " and pressed return" } else { "" },
+                if fg { " (foreground)" } else { "" }
+            ))
         }
         "computer_key" => {
-            let spec = args.get("keys").and_then(Value::as_str).ok_or_else(|| anyhow!("`keys` is required, e.g. \"cmd+l\""))?;
+            let spec = args
+                .get("keys")
+                .or_else(|| args.get("key"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("`keys` is required, e.g. \"cmd+l\""))?;
             let combos = keys::parse(spec)?;
             if fg {
                 if combos.iter().any(system_shortcut) {
@@ -1404,5 +1659,44 @@ mod person_tests {
         assert!(person_quiet(0.4, Some(0.45)));
         // The person moved the mouse after it.
         assert!(!person_quiet(0.4, Some(3.0)));
+    }
+
+    #[test]
+    fn dock_layer20_overlay_does_not_block_other_apps() {
+        assert!(is_non_blocking_overlay(31586, 643, 20, "Dock", Some("com.apple.dock")));
+        assert!(is_non_blocking_overlay(31586, 643, 20, "", Some("com.apple.dock")));
+        // Targeting the Dock itself does not skip its own window.
+        assert!(!is_non_blocking_overlay(643, 643, 20, "Dock", Some("com.apple.dock")));
+        // Normal apps, Spotlight, and menubar windows still block clicks.
+        assert!(!is_non_blocking_overlay(31586, 93717, 0, "CodeAny", Some("ai.codeany.desktop")));
+        assert!(!is_non_blocking_overlay(31586, 167, 24, "Menubar", None));
+        assert!(!is_non_blocking_overlay(31586, 700, 23, "Spotlight", Some("com.apple.Spotlight")));
+    }
+
+    #[test]
+    fn clip_multiline_collapses_blank_lines_and_preserves_tail() {
+        let terminal = "\n\n  >_ OpenAI Codex (v0.174.0)\n     ~/code/codeany\n\n\n\n\n\n\n\n\n\n\n\n› 帮我画个小猫咪\n• Working (2s)\n\n";
+        let clipped = clip_multiline(terminal);
+        assert!(clipped.contains("OpenAI Codex"));
+        assert!(clipped.contains("› 帮我画个小猫咪"));
+        assert!(clipped.contains("• Working (2s)"));
+        assert!(!clipped.contains("\\n\\n\\n"));
+
+        let long_body = format!("HEADER_START\n{}\nTAIL_PROMPT_END", "a".repeat(600));
+        let clipped_long = clip_multiline(&long_body);
+        assert!(clipped_long.starts_with("HEADER_START"));
+        assert!(clipped_long.contains(" … "));
+        assert!(clipped_long.ends_with("TAIL_PROMPT_END"));
+    }
+
+    #[test]
+    fn imageio_resize_encodes_valid_jpeg() {
+        // 1x1 PNG -> ImageIO thumbnail -> valid JPEG bytes.
+        let tiny_png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+            .unwrap();
+        let (jpg, w, h) = resize_jpeg_in_memory(&tiny_png, MAX_IMAGE_EDGE, 0.72).expect("imageio resize");
+        assert!(!jpg.is_empty());
+        assert_eq!((w, h), (1, 1));
     }
 }
