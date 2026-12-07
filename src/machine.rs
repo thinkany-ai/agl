@@ -21,6 +21,7 @@ use crate::session::Origin;
 
 pub mod approvals;
 pub mod computer;
+mod download;
 mod executions;
 mod images;
 pub mod provider;
@@ -92,7 +93,7 @@ pub(crate) fn allowed(cfg: &Config, origin: &Origin, method: &str) -> Result<()>
     let Origin::Hub { url, .. } = origin else { return Ok(()) };
     let access = cfg.hub(url).map(|h| h.access.as_str()).unwrap_or("ask");
     let ok = match method {
-        "fs.read" => true,
+        "fs.read" | "fs.stat" => true,
         "fs.write" | "fs.edit" => matches!(access, "edit" | "full"),
         _ => access == "full",
     };
@@ -162,17 +163,23 @@ fn resolve(path: &str) -> Result<PathBuf> {
     Ok(p)
 }
 
+pub(crate) fn check_hub_path(origin: &Origin, path: &std::path::Path, method: &str) -> Result<()> {
+    if matches!(origin, Origin::Hub { .. }) && inside(path, &crate::config::home()) {
+        bail!("`{method}`: not shared with hubs (agl's own files, or a path with `..`)");
+    }
+    Ok(())
+}
+
 pub async fn dispatch(cfg: &Config, origin: &Origin, method: &str, params: Value) -> Result<Value> {
     allowed(cfg, origin, method)?;
     if matches!(origin, Origin::Hub { .. }) && method.starts_with("fs.") {
         if let Some(path) = params.get("path").and_then(Value::as_str) {
-            if inside(&resolve(path)?, &crate::config::home()) {
-                bail!("`{method}`: not shared with hubs (agl's own files, or a path with `..`)");
-            }
+            check_hub_path(origin, &resolve(path)?, method)?;
         }
     }
     match method {
         "fs.read" => read(params).await,
+        "fs.stat" => stat(params).await,
         "fs.write" => write(params).await,
         "fs.edit" => edit(params).await,
         "exec" => {
@@ -223,6 +230,47 @@ async fn read(params: Value) -> Result<Value> {
         bail!("file is larger than 100 MB");
     }
     Ok(json!({"content_base64": base64::engine::general_purpose::STANDARD.encode(&bytes), "size": bytes.len()}))
+}
+
+#[derive(Deserialize)]
+struct StatParams {
+    path: String,
+}
+
+/// Minimal read-only metadata probe for a path (existence, kind, size).
+async fn stat(params: Value) -> Result<Value> {
+    let p: StatParams = serde_json::from_value(params).context("fs.stat params")?;
+    let path = resolve(&p.path)?;
+    match tokio::fs::metadata(&path).await {
+        Ok(meta) => Ok(json!({
+            "exists": true,
+            "is_file": meta.is_file(),
+            "is_dir": meta.is_dir(),
+            "size": meta.len(),
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // A dangling symlink still occupies the path (and would be replaced on write).
+            let dangling = tokio::fs::symlink_metadata(&path).await.is_ok();
+            Ok(json!({
+                "exists": dangling,
+                "is_file": false,
+                "is_dir": false,
+            }))
+        }
+        Err(e) => Err(e).with_context(|| format!("stat {}", path.display())),
+    }
+}
+
+#[derive(Deserialize)]
+struct WriteDownloadParams {
+    path: String,
+}
+
+async fn write_download(origin: &Origin, params: Value, spec: &download::FileDownload) -> Result<Value> {
+    let p: WriteDownloadParams = serde_json::from_value(params).context("write params")?;
+    let path = resolve(&p.path)?;
+    check_hub_path(origin, &path, "write")?;
+    download::download_to_path(&path, spec).await
 }
 
 #[derive(Deserialize)]
@@ -443,8 +491,11 @@ mod tests {
     fn hub_access_gates_methods() {
         let (cfg, hub) = hub_cfg("ask");
         assert!(allowed(&cfg, &hub, "fs.read").is_ok());
+        assert!(allowed(&cfg, &hub, "fs.stat").is_ok());
         assert!(allowed(&cfg, &hub, "fs.write").is_err());
         assert!(allowed(&cfg, &hub, "exec").is_err());
+        let (cfg, hub) = hub_cfg("read_only");
+        assert!(allowed(&cfg, &hub, "fs.stat").is_ok());
         let (cfg, hub) = hub_cfg("edit");
         assert!(allowed(&cfg, &hub, "fs.write").is_ok());
         assert!(allowed(&cfg, &hub, "exec").is_err());
@@ -504,6 +555,118 @@ mod tests {
         assert_eq!((r["stdout"].as_str(), r["stderr"].as_str(), r["exit_code"].as_i64()), (Some("hello"), Some("oops\n"), Some(3)));
         let r = exec(json!({"argv": ["sleep", "5"], "timeout_ms": 200}), None).await.unwrap();
         assert_eq!(r["timed_out"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn stat_reports_missing_file_dir_and_dangling_symlink() {
+        let dir = std::env::temp_dir().join(format!("agl-stat-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        std::fs::write(&file, b"hello").unwrap();
+        let missing = dir.join("nope.txt");
+
+        let r = stat(json!({"path": missing.to_str().unwrap()})).await.unwrap();
+        assert_eq!(r, json!({"exists": false, "is_file": false, "is_dir": false}));
+
+        let r = stat(json!({"path": file.to_str().unwrap()})).await.unwrap();
+        assert_eq!(r, json!({"exists": true, "is_file": true, "is_dir": false, "size": 5}));
+
+        let r = stat(json!({"path": dir.to_str().unwrap()})).await.unwrap();
+        assert_eq!(r["exists"], true);
+        assert_eq!(r["is_file"], false);
+        assert_eq!(r["is_dir"], true);
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("dangling");
+            std::os::unix::fs::symlink(dir.join("gone"), &link).unwrap();
+            let r = stat(json!({"path": link.to_str().unwrap()})).await.unwrap();
+            assert_eq!(r, json!({"exists": true, "is_file": false, "is_dir": false}));
+        }
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tools_call_write_with_file_download_and_approvals() {
+        use axum::{routing::get, Router};
+        use tokio::net::TcpListener;
+
+        let payload = b"\x89PNG\r\n\x1a\nfake-image".to_vec();
+        let body = payload.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new().route("/pic.png", get(move || async move { body.clone() }));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let rt = Runtime::default();
+        let dir = std::env::temp_dir().join(format!("agl-tool-dl-{}", uuid::Uuid::new_v4().simple()));
+        let dest = dir.join("pic.png");
+        let url = format!("http://{addr}/pic.png");
+
+        // Reject file_download on non-write tool.
+        let (cfg, hub) = hub_cfg("full");
+        let err = rt
+            .dispatch(
+                &cfg,
+                &hub,
+                "tools.call",
+                json!({"name": "read", "arguments": {"path": dest.to_str().unwrap()}, "file_download": {"url": url}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("only supported for the write tool"));
+
+        // Reject both content and file_download.
+        let err = rt
+            .dispatch(
+                &cfg,
+                &hub,
+                "tools.call",
+                json!({"name": "write", "arguments": {"path": dest.to_str().unwrap(), "content": "hi"}, "file_download": {"url": url}}),
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("not both"));
+
+        // Hold under `ask` with approvals: true, then approve and verify bytes on disk.
+        let (ask_cfg, ask_hub) = hub_cfg("ask");
+        let held = rt
+            .dispatch(
+                &ask_cfg,
+                &ask_hub,
+                "tools.call",
+                json!({
+                    "name": "write",
+                    "arguments": {"path": dest.to_str().unwrap()},
+                    "approvals": true,
+                    "session": "s1",
+                    "file_download": {"url": url}
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(held["status"], "approval_required");
+        assert!(!dest.exists());
+        let approval_id = held["approval_id"].as_str().unwrap();
+
+        let res = rt
+            .dispatch(
+                &ask_cfg,
+                &ask_hub,
+                "tools.approve",
+                json!({"approval_id": approval_id, "decision": "allow"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["size"], payload.len());
+        assert_eq!(res["overwritten"], false);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+
+        server.abort();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

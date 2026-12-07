@@ -108,10 +108,10 @@ fn clip(s: &str, max: usize) -> String {
 pub fn title(tool: &str, args: &Value) -> String {
     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
     match tool {
-        "write" => {
-            let n = args.get("content").and_then(Value::as_str).map_or(0, str::len);
-            format!("Write {} ({n} bytes)", clip(path, 200))
-        }
+        "write" => match args.get("content").and_then(Value::as_str) {
+            Some(c) => format!("Write {} ({} bytes)", clip(path, 200), c.len()),
+            None => format!("Write {}", clip(path, 200)),
+        },
         "edit" => format!("Edit {}", clip(path, 200)),
         "exec" => {
             let cmd = match args.get("command").and_then(Value::as_str) {

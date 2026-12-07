@@ -85,12 +85,19 @@ pub async fn call(runtime: &Runtime, cfg: &Config, origin: &Origin, params: Valu
         /// their bytes (0.3.17).
         #[serde(default)]
         image_upload: Option<ImageUpload>,
+        /// `write` tool: stream a file from this signed URL straight to `path`
+        /// instead of passing inline UTF-8 `content` (symmetric to `image_upload`).
+        #[serde(default)]
+        file_download: Option<super::download::FileDownload>,
     }
     #[derive(Deserialize)]
     struct ImageUpload {
         url: String,
     }
-    let p: Call = serde_json::from_value(params).context("tools.call params")?;
+    let mut p: Call = serde_json::from_value(params).context("tools.call params")?;
+    if p.file_download.is_some() && p.name != "write" {
+        bail!("file_download is only supported for the write tool");
+    }
     if computer::is_tool(&p.name) {
         if !p.arguments.is_object() {
             bail!("arguments must be an object");
@@ -120,8 +127,15 @@ pub async fn call(runtime: &Runtime, cfg: &Config, origin: &Origin, params: Valu
     if !names().contains(&p.name) {
         bail!("unknown built-in tool `{}`", p.name);
     }
-    if !p.arguments.is_object() {
+    let Some(args_obj) = p.arguments.as_object_mut() else {
         bail!("arguments must be an object");
+    };
+    args_obj.remove("_agl");
+    if let Some(dl) = p.file_download {
+        if args_obj.contains_key("content") {
+            bail!("provide either content or file_download, not both");
+        }
+        args_obj.insert("_agl".into(), json!({ "file_download": dl }));
     }
     match approvals::gate(cfg, origin, &p.name, &p.arguments, p.approvals) {
         Gate::Allow => run(runtime, cfg, origin, &p.name, p.arguments).await,
@@ -158,13 +172,23 @@ async fn run(runtime: &Runtime, cfg: &Config, origin: &Origin, name: &str, mut a
             object.insert("encoding".into(), json!("utf8"));
             super::read(args).await
         }
-        "write" | "edit" => {
-            let _guard = runtime.files.lock().await;
-            if name == "write" {
-                super::write(args).await
+        "write" => {
+            let dl = object
+                .remove("_agl")
+                .and_then(|mut v| v.as_object_mut().and_then(|m| m.remove("file_download")))
+                .map(serde_json::from_value::<super::download::FileDownload>)
+                .transpose()
+                .context("file_download params")?;
+            if let Some(dl) = dl {
+                super::write_download(origin, args, &dl).await
             } else {
-                super::edit(args).await
+                let _guard = runtime.files.lock().await;
+                super::write(args).await
             }
+        }
+        "edit" => {
+            let _guard = runtime.files.lock().await;
+            super::edit(args).await
         }
         "exec" => {
             let action = object.remove("action").unwrap_or(json!("start"));
