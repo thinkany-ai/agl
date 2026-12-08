@@ -279,6 +279,21 @@ pub struct PermissionAsk {
 }
 
 #[derive(Debug)]
+pub struct QuestionAsk {
+    /// Driver-unique key, handed back in `respond_question`.
+    pub key: String,
+    pub questions: Vec<crate::protocol::QuestionItem>,
+}
+
+pub(crate) fn label_is_recommended(label: &str) -> bool {
+    let lower = label.to_lowercase();
+    lower.contains("(recommended)")
+        || lower.contains("（recommended）")
+        || lower.contains("(推荐)")
+        || lower.contains("（推荐）")
+}
+
+#[derive(Debug)]
 pub enum DriverMsg {
     Event(AgentEvent),
     /// The runtime's own conversation id, used to resume after a restart.
@@ -286,6 +301,9 @@ pub enum DriverMsg {
     Permission(PermissionAsk),
     /// The runtime withdrew a permission request (turn ended / cancelled).
     PermissionCancelled(String),
+    Question(QuestionAsk),
+    /// The runtime withdrew a question request (turn ended / cancelled).
+    QuestionCancelled(String),
     TurnDone {
         outcome: String,
         error: Option<String>,
@@ -434,6 +452,18 @@ impl Driver {
             Driver::Codex(d) => d.respond(key, decision).await,
             Driver::Acp(d) => d.respond(key, decision).await,
             Driver::OneShot(_) => Ok(()),
+        }
+    }
+
+    pub async fn respond_question(
+        &mut self,
+        key: &str,
+        answers: Option<std::collections::HashMap<String, Vec<String>>>,
+    ) -> Result<()> {
+        match self {
+            Driver::Claude(d) => d.respond_question(key, answers).await,
+            Driver::Codex(d) => d.respond_question(key, answers).await,
+            Driver::Acp(_) | Driver::OneShot(_) => Ok(()),
         }
     }
 

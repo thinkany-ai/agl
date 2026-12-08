@@ -144,6 +144,23 @@ pub enum AgentEvent {
     },
     /// decision: allow | allow_session | deny; by: client | policy | session | timeout | cancelled
     PermissionResolved { request_id: String, decision: String, by: String },
+    /// The agent asks the user one or more structured questions (e.g. Claude
+    /// `AskUserQuestion`, Codex `item/tool/requestUserInput`). Answer with
+    /// `session.answer`.
+    QuestionRequest {
+        request_id: String,
+        questions: Vec<QuestionItem>,
+        /// Unix ms after which agl cancels it if unanswered.
+        expires_at: u64,
+    },
+    /// answers: map of question key -> selected labels / custom text;
+    /// by: client | timeout | cancelled
+    QuestionResolved {
+        request_id: String,
+        #[serde(default)]
+        answers: Value,
+        by: String,
+    },
     /// Every 15s while a turn runs. `stalled` after 60s without agent output.
     Heartbeat { turn_id: String, elapsed_ms: u64, idle_ms: u64, stalled: bool },
     /// The runtime is retrying a failed model request.
@@ -170,6 +187,34 @@ pub enum AgentEvent {
         model: Option<String>,
     },
     Error { message: String },
+}
+
+/// One selectable option in a structured `QuestionRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub recommended: bool,
+}
+
+/// One structured question in a `QuestionRequest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionItem {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<String>,
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<QuestionOption>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multi_select: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// A task an agent runs in the background, past the turn that started it.

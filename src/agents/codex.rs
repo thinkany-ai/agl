@@ -13,8 +13,12 @@ use serde_json::{json, Value};
 use tokio::process::Child;
 
 use super::rpc::Peer;
-use super::{base64_image, base_command, clip, file_image, kill_tree, split_content, spawn_frame_reader, spawn_stderr_tail, track, Decision, DriverMsg, DriverTx, PermissionAsk, SpawnSpec};
-use crate::protocol::AgentEvent;
+use super::{
+    base64_image, base_command, clip, file_image, kill_tree, label_is_recommended, split_content,
+    spawn_frame_reader, spawn_stderr_tail, track, Decision, DriverMsg, DriverTx, PermissionAsk,
+    QuestionAsk, SpawnSpec,
+};
+use crate::protocol::{AgentEvent, QuestionItem, QuestionOption};
 
 const ACK: Duration = Duration::from_secs(60);
 
@@ -47,13 +51,79 @@ enum Approval {
 }
 
 type Approvals = Arc<Mutex<HashMap<String, Approval>>>;
+type Questions = Arc<Mutex<HashMap<String, Value>>>;
 
 pub struct CodexDriver {
     child: Child,
     peer: Peer,
     state: Arc<Mutex<TurnState>>,
     approvals: Approvals,
+    questions: Questions,
     thread_id: String,
+}
+
+fn parse_codex_questions(params: &Value) -> Vec<QuestionItem> {
+    let Some(arr) = params["questions"].as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .filter_map(|(ix, q)| {
+            let prompt = q["question"]
+                .as_str()
+                .or_else(|| q["prompt"].as_str())?
+                .trim()
+                .to_string();
+            if prompt.is_empty() {
+                return None;
+            }
+            let id = q["id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| format!("q{}", ix + 1));
+            let header = q["header"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let multi_select = q["multiSelect"]
+                .as_bool()
+                .or_else(|| q["multi_select"].as_bool())
+                .unwrap_or(false);
+            let options: Vec<QuestionOption> = q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| {
+                    let label = o["label"].as_str()?.trim().to_string();
+                    if label.is_empty() {
+                        return None;
+                    }
+                    let description = o["description"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let recommended = o["recommended"]
+                        .as_bool()
+                        .unwrap_or_else(|| label_is_recommended(&label));
+                    Some(QuestionOption { label, description, recommended })
+                })
+                .collect();
+            if options.is_empty() {
+                return None;
+            }
+            Some(QuestionItem {
+                id,
+                header,
+                prompt,
+                options,
+                multi_select,
+            })
+        })
+        .collect()
 }
 
 const TOOL_ITEMS: &[&str] = &["commandExecution", "fileChange", "mcpToolCall", "webSearch", "dynamicToolCall", "imageView", "imageGeneration"];
@@ -134,9 +204,10 @@ impl CodexDriver {
         let tail = spawn_stderr_tail(child.stderr.take().unwrap());
         let state = Arc::new(Mutex::new(TurnState { limit: spec.tool_output_limit, ..Default::default() }));
         let approvals: Approvals = Arc::default();
+        let questions: Questions = Arc::default();
 
         let gen = spec.generation;
-        let (p, st, ap, t2) = (peer.clone(), state.clone(), approvals.clone(), tx.clone());
+        let (p, st, ap, qs, t2) = (peer.clone(), state.clone(), approvals.clone(), questions.clone(), tx.clone());
         let reader = spawn_frame_reader(stdout, move |msg| {
             if p.route_reply(&msg) {
                 return;
@@ -144,11 +215,14 @@ impl CodexDriver {
             let method = msg["method"].as_str().unwrap_or_default().to_string();
             let params = &msg["params"];
             if let Some(id) = msg.get("id").cloned() {
-                server_request(&p, &ap, &t2, gen, id, &method, params);
+                server_request(&p, &ap, &qs, &t2, gen, id, &method, params);
             } else if method == "serverRequest/resolved" {
                 let key = params["requestId"].to_string();
                 if ap.lock().unwrap().remove(&key).is_some() {
-                    let _ = t2.send((gen, DriverMsg::PermissionCancelled(key)));
+                    let _ = t2.send((gen, DriverMsg::PermissionCancelled(key.clone())));
+                }
+                if qs.lock().unwrap().remove(&key).is_some() {
+                    let _ = t2.send((gen, DriverMsg::QuestionCancelled(key)));
                 }
             } else {
                 for out in map_notification(&method, params, &st) {
@@ -166,7 +240,7 @@ impl CodexDriver {
             });
         }
 
-        let mut d = CodexDriver { child, peer, state, approvals, thread_id: String::new() };
+        let mut d = CodexDriver { child, peer, state, approvals, questions, thread_id: String::new() };
         let res = match d.open(spec).await {
             Ok(r) => r,
             Err(e) => {
@@ -280,12 +354,29 @@ impl CodexDriver {
         self.peer.reply(&id, result).await
     }
 
+    pub async fn respond_question(
+        &mut self,
+        key: &str,
+        answers: Option<HashMap<String, Vec<String>>>,
+    ) -> Result<()> {
+        let Some(id) = self.questions.lock().unwrap().remove(key) else {
+            return Ok(());
+        };
+        let mut ans_obj = serde_json::Map::new();
+        if let Some(map) = answers {
+            for (q_id, vals) in map {
+                ans_obj.insert(q_id, json!({"answers": vals}));
+            }
+        }
+        self.peer.reply(&id, json!({"answers": Value::Object(ans_obj)})).await
+    }
+
     pub async fn shutdown(mut self) {
         kill_tree(&mut self.child).await;
     }
 }
 
-fn server_request(p: &Peer, ap: &Approvals, tx: &DriverTx, gen: u64, id: Value, method: &str, params: &Value) {
+fn server_request(p: &Peer, ap: &Approvals, qs: &Questions, tx: &DriverTx, gen: u64, id: Value, method: &str, params: &Value) {
     let key = id.to_string();
     let ask = |tool: &str, title: String, kind: Approval| {
         ap.lock().unwrap().insert(key.clone(), kind);
@@ -326,11 +417,22 @@ fn server_request(p: &Peer, ap: &Approvals, tx: &DriverTx, gen: u64, id: Value, 
                 .unwrap_or_default();
             ask(&format!("mcp:{server}"), msg, Approval::Elicitation(id, persist));
         }
+        "item/tool/requestUserInput" => {
+            let parsed = parse_codex_questions(params);
+            if !parsed.is_empty() {
+                qs.lock().unwrap().insert(key.clone(), id);
+                let _ = tx.send((gen, DriverMsg::Question(QuestionAsk { key, questions: parsed })));
+            } else {
+                let p = p.clone();
+                tokio::spawn(async move {
+                    let _ = p.reply(&id, json!({"answers": {}})).await;
+                });
+            }
+        }
         _ => {
             let p = p.clone();
             let result = match method {
                 "mcpServer/elicitation/request" => Some(json!({"action": "decline", "content": null})),
-                "item/tool/requestUserInput" => Some(json!({"answers": {}})),
                 "currentTime/read" => Some(json!({"currentTimeAt": crate::protocol::now_ms() / 1000})),
                 _ => None,
             };
@@ -766,5 +868,27 @@ standalone_web_search                    under development  false\n";
         assert!(thread_params(&spec).get("developerInstructions").is_none());
         spec.instructions = Some("Be terse.".into());
         assert_eq!(thread_params(&spec)["developerInstructions"], "Be terse.", "on start and resume alike");
+    }
+
+    #[test]
+    fn parses_request_user_input_questions() {
+        let params = json!({
+            "questions": [{
+                "id": "archive_policy",
+                "header": "Archive",
+                "question": "Auto-archive default?",
+                "options": [
+                    {"label": "7 days (Recommended)", "description": "Archive idle threads after 7d"},
+                    {"label": "Off", "description": "Keep all threads"}
+                ]
+            }]
+        });
+        let qs = parse_codex_questions(&params);
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].id, "archive_policy");
+        assert_eq!(qs[0].prompt, "Auto-archive default?");
+        assert_eq!(qs[0].options.len(), 2);
+        assert!(qs[0].options[0].recommended);
+        assert_eq!(qs[0].options[0].description.as_deref(), Some("Archive idle threads after 7d"));
     }
 }

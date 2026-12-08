@@ -800,6 +800,12 @@ impl Renderer {
                 self.meta(env, &s)
             }
             AgentEvent::PermissionResolved { decision, by, .. } if by != "client" => self.meta(env, &format!("[permission {decision} by {by}]")),
+            AgentEvent::QuestionRequest { questions, .. } => {
+                for q in questions {
+                    self.meta(env, &format!("[question] {}", q.prompt));
+                }
+            }
+            AgentEvent::QuestionResolved { by, .. } if by != "client" => self.meta(env, &format!("[question {by}]")),
             AgentEvent::Retrying { message } => self.meta(env, &format!("[retrying] {message}")),
             AgentEvent::Heartbeat { stalled: true, idle_ms, .. } => self.meta(env, &format!("[no output for {}s]", idle_ms / 1000)),
             AgentEvent::TurnEnded { outcome, error, .. } => match outcome.as_str() {

@@ -704,6 +704,30 @@ pub async fn dispatch(d: &Arc<Daemon>, method: &str, params: Value, origin: &Ori
             mgr.approve(&sid()?, str_param(&params, "request_id")?, str_param(&params, "decision")?).await?;
             json!({"ok": true})
         }
+        "session.answer" => {
+            let answers = if params.get("answers").is_none_or(Value::is_null) {
+                None
+            } else {
+                let obj = params["answers"]
+                    .as_object()
+                    .ok_or_else(|| anyhow!("answers must be an object or null"))?;
+                let mut map = std::collections::HashMap::with_capacity(obj.len());
+                for (k, v) in obj {
+                    let vals = match v {
+                        Value::String(s) => vec![s.clone()],
+                        Value::Array(arr) => arr
+                            .iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    map.insert(k.clone(), vals);
+                }
+                Some(map)
+            };
+            mgr.answer(&sid()?, str_param(&params, "request_id")?, answers).await?;
+            json!({"ok": true})
+        }
         "session.abort" => {
             mgr.abort(&sid()?)?;
             json!({"ok": true})

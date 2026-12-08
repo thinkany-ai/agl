@@ -190,6 +190,11 @@ enum Cmd {
     Suspend,
     Warm,
     Approve { request_id: String, decision: Decision, done: oneshot::Sender<Result<()>> },
+    Answer {
+        request_id: String,
+        answers: Option<HashMap<String, Vec<String>>>,
+        done: oneshot::Sender<Result<()>>,
+    },
     Reconfigure,
     /// `shutdown`: the daemon is stopping (keep the history), not `session.close`.
     Close { done: oneshot::Sender<()>, shutdown: bool },
@@ -544,6 +549,19 @@ impl Manager {
         wait.await.map_err(|_| anyhow!("session is closed"))?
     }
 
+    pub async fn answer(
+        &self,
+        key: &str,
+        request_id: &str,
+        answers: Option<HashMap<String, Vec<String>>>,
+    ) -> Result<()> {
+        let (_, _, tx) = self.handle(key)?;
+        let (done, wait) = oneshot::channel();
+        tx.send(Cmd::Answer { request_id: request_id.into(), answers, done })
+            .map_err(|_| anyhow!("session is closed"))?;
+        wait.await.map_err(|_| anyhow!("session is closed"))?
+    }
+
     /// Change model / effort / access. A live process is restarted with
     /// native resume at the next turn, so the conversation is kept.
     pub fn configure(&self, key: &str, p: ConfigureParams) -> Result<SessionMeta> {
@@ -890,6 +908,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
     let mut queue: VecDeque<(String, String)> = VecDeque::new();
     let mut current: Option<Running> = None;
     let mut approvals: HashMap<String, Pending> = HashMap::new();
+    let mut questions: HashMap<String, Pending> = HashMap::new();
     let mut resume_retried = false;
     let mut launch_ms: Option<u64> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -993,7 +1012,30 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                             }
                             _ => Err(anyhow!("no pending permission request `{request_id}`")),
                         };
-                        shared.meta.lock().unwrap().pending_approvals = approvals.len();
+                        shared.meta.lock().unwrap().pending_approvals = approvals.len() + questions.len();
+                        let _ = done.send(res);
+                    }
+                    Cmd::Answer { request_id, answers, done } => {
+                        let res = match (questions.remove(&request_id), driver.as_mut()) {
+                            (Some(p), Some(d)) => {
+                                let r = d.respond_question(&p.key, answers.clone()).await;
+                                let by = if answers.is_some() { "client" } else { "cancelled" };
+                                let payload = answers
+                                    .map(|m| serde_json::to_value(m).unwrap_or_else(|_| json!({})))
+                                    .unwrap_or_else(|| json!({}));
+                                emit!(AgentEvent::QuestionResolved {
+                                    request_id,
+                                    answers: payload,
+                                    by: by.into(),
+                                });
+                                r
+                            }
+                            _ => Err(anyhow!("no pending question request `{request_id}`")),
+                        };
+                        shared.meta.lock().unwrap().pending_approvals = approvals.len() + questions.len();
+                        if approvals.is_empty() && questions.is_empty() && shared.meta.lock().unwrap().status == "waiting" {
+                            mgr.set_status(&shared, "running");
+                        }
                         let _ = done.send(res);
                     }
                     Cmd::Close { done, shutdown } => {
@@ -1020,7 +1062,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                 }
                 if let Some(r) = current.as_mut() {
                     r.last_output = Instant::now();
-                    if matches!(msg, DriverMsg::Event(AgentEvent::TextDelta { .. } | AgentEvent::Reasoning { .. } | AgentEvent::ToolStart { .. }) | DriverMsg::Permission(_)) {
+                    if matches!(msg, DriverMsg::Event(AgentEvent::TextDelta { .. } | AgentEvent::Reasoning { .. } | AgentEvent::ToolStart { .. }) | DriverMsg::Permission(_) | DriverMsg::Question(_)) {
                         let ms = r.started.elapsed().as_millis() as u64;
                         r.first_event_ms.get_or_insert(ms);
                     }
@@ -1100,7 +1142,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                                 mgr.set_status(&shared, "waiting");
                             }
                         }
-                        shared.meta.lock().unwrap().pending_approvals = approvals.len();
+                        shared.meta.lock().unwrap().pending_approvals = approvals.len() + questions.len();
                     }
                     DriverMsg::PermissionCancelled(key) => {
                         let ids: Vec<String> = approvals.iter().filter(|(_, p)| p.key == key).map(|(k, _)| k.clone()).collect();
@@ -1108,11 +1150,36 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                             approvals.remove(&id);
                             emit!(AgentEvent::PermissionResolved { request_id: id, decision: "deny".into(), by: "cancelled".into() });
                         }
-                        shared.meta.lock().unwrap().pending_approvals = approvals.len();
+                        shared.meta.lock().unwrap().pending_approvals = approvals.len() + questions.len();
+                    }
+                    DriverMsg::Question(ask) => {
+                        let request_id = short_id();
+                        // Questions require human input (never auto-approved by access policy);
+                        // give at least 30 minutes before timing out.
+                        let timeout = mgr.cfg.read().unwrap().approval_timeout_secs.max(1800);
+                        emit!(AgentEvent::QuestionRequest {
+                            request_id: request_id.clone(),
+                            questions: ask.questions,
+                            expires_at: now_ms() + timeout * 1000,
+                        });
+                        questions.insert(
+                            request_id,
+                            Pending { key: ask.key, expires: Instant::now() + Duration::from_secs(timeout) },
+                        );
+                        mgr.set_status(&shared, "waiting");
+                        shared.meta.lock().unwrap().pending_approvals = approvals.len() + questions.len();
+                    }
+                    DriverMsg::QuestionCancelled(key) => {
+                        let ids: Vec<String> = questions.iter().filter(|(_, p)| p.key == key).map(|(k, _)| k.clone()).collect();
+                        for id in ids {
+                            questions.remove(&id);
+                            emit!(AgentEvent::QuestionResolved { request_id: id, answers: json!({}), by: "cancelled".into() });
+                        }
+                        shared.meta.lock().unwrap().pending_approvals = approvals.len() + questions.len();
                     }
                     DriverMsg::TurnDone { outcome, error, usage, text } => {
                         let Some(r) = current.take() else { continue };
-                        cancel_approvals(&mgr, &shared, &mut approvals);
+                        cancel_approvals(&mgr, &shared, &mut approvals, &mut questions);
                         let (agent, use_login, native) = {
                             let m = shared.meta.lock().unwrap();
                             (m.agent.clone(), m.use_login, m.native_id.clone())
@@ -1179,7 +1246,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         if let Some(tasks) = stopped {
                             emit!(AgentEvent::Tasks { tasks });
                         }
-                        cancel_approvals(&mgr, &shared, &mut approvals);
+                        cancel_approvals(&mgr, &shared, &mut approvals, &mut questions);
                         if let Some(r) = current.take() {
                             let (outcome, error) = if r.aborting.is_some() {
                                 ("aborted".to_string(), None)
@@ -1207,8 +1274,15 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                     }
                     emit!(AgentEvent::PermissionResolved { request_id: id, decision: "deny".into(), by: "timeout".into() });
                 }
-                shared.meta.lock().unwrap().pending_approvals = approvals.len();
-                if approvals.is_empty() && shared.meta.lock().unwrap().status == "waiting" {
+                let expired_q: Vec<String> = questions.iter().filter(|(_, p)| p.expires <= Instant::now()).map(|(k, _)| k.clone()).collect();
+                for id in expired_q {
+                    if let (Some(p), Some(d)) = (questions.remove(&id), driver.as_mut()) {
+                        let _ = d.respond_question(&p.key, None).await;
+                    }
+                    emit!(AgentEvent::QuestionResolved { request_id: id, answers: json!({}), by: "timeout".into() });
+                }
+                shared.meta.lock().unwrap().pending_approvals = approvals.len() + questions.len();
+                if approvals.is_empty() && questions.is_empty() && shared.meta.lock().unwrap().status == "waiting" {
                     mgr.set_status(&shared, "running");
                 }
                 let mut kill_reason: Option<String> = None;
@@ -1219,12 +1293,12 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                             turn_id: r.turn_id.clone(),
                             elapsed_ms: r.started.elapsed().as_millis() as u64,
                             idle_ms: idle.as_millis() as u64,
-                            stalled: idle > Duration::from_secs(60) && approvals.is_empty(),
+                            stalled: idle > Duration::from_secs(60) && approvals.is_empty() && questions.is_empty(),
                         });
                     }
                     if r.aborting.map(|t| t.elapsed() > Duration::from_secs(10)).unwrap_or(false) {
                         kill_reason = Some(String::new());
-                    } else if r.retrying && cfg.stall_timeout_secs > 0 && idle > Duration::from_secs(cfg.stall_timeout_secs) && approvals.is_empty() {
+                    } else if r.retrying && cfg.stall_timeout_secs > 0 && idle > Duration::from_secs(cfg.stall_timeout_secs) && approvals.is_empty() && questions.is_empty() {
                         kill_reason = Some(format!("stalled: no output for {}s after a model retry", idle.as_secs()));
                     } else if cfg.turn_timeout_secs > 0 && r.started.elapsed() > Duration::from_secs(cfg.turn_timeout_secs) {
                         kill_reason = Some(format!("turn exceeded {}s", cfg.turn_timeout_secs));
@@ -1233,7 +1307,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                 if let Some(reason) = kill_reason {
                     // The runtime did not end the turn itself: stop the tree.
                     stop_driver!();
-                    cancel_approvals(&mgr, &shared, &mut approvals);
+                    cancel_approvals(&mgr, &shared, &mut approvals, &mut questions);
                     if let Some(r) = current.take() {
                         let (outcome, error) = if reason.is_empty() { ("aborted".to_string(), None) } else { ("failed".to_string(), Some(reason)) };
                         let t = timing(&r);
@@ -1346,16 +1420,24 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                 Err(e) => emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(format!("{e:#}")), usage: None, timing: None, text: None }),
             }
         }
-        if current.is_none() && driver.is_some() && approvals.is_empty() {
+        if current.is_none() && driver.is_some() && approvals.is_empty() && questions.is_empty() {
             mgr.set_status(&shared, "idle");
         }
         shared.meta.lock().unwrap().queued = queue.len();
     }
 }
 
-fn cancel_approvals(mgr: &Manager, shared: &Shared, approvals: &mut HashMap<String, Pending>) {
+fn cancel_approvals(
+    mgr: &Manager,
+    shared: &Shared,
+    approvals: &mut HashMap<String, Pending>,
+    questions: &mut HashMap<String, Pending>,
+) {
     for (id, _) in approvals.drain() {
         mgr.emit(shared, AgentEvent::PermissionResolved { request_id: id, decision: "deny".into(), by: "cancelled".into() });
+    }
+    for (id, _) in questions.drain() {
+        mgr.emit(shared, AgentEvent::QuestionResolved { request_id: id, answers: json!({}), by: "cancelled".into() });
     }
     shared.meta.lock().unwrap().pending_approvals = 0;
 }

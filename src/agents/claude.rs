@@ -14,8 +14,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::Mutex as AsyncMutex;
 
-use super::{base_command, kill_tree, split_content, spawn_frame_reader, spawn_stderr_tail, track, Decision, DriverMsg, DriverTx, PermissionAsk, SpawnSpec};
-use crate::protocol::{now_ms, AgentEvent, BackgroundTask};
+use super::{
+    base_command, kill_tree, label_is_recommended, split_content, spawn_frame_reader,
+    spawn_stderr_tail, track, Decision, DriverMsg, DriverTx, PermissionAsk, QuestionAsk, SpawnSpec,
+};
+use crate::protocol::{now_ms, AgentEvent, BackgroundTask, QuestionItem, QuestionOption};
 
 /// Read-only tools allowed in `read_only` access (everything else is denied
 /// without asking, `--permission-mode dontAsk`).
@@ -27,8 +30,60 @@ pub struct ClaudeDriver {
     req_seq: u64,
     /// Pending can_use_tool requests: request_id -> original input.
     pending: Arc<Mutex<HashMap<String, Value>>>,
+    /// Pending AskUserQuestion requests: request_id -> original input.
+    pending_questions: Arc<Mutex<HashMap<String, Value>>>,
     /// The instructions file, removed with the driver.
     _instructions: Option<PrivateFile>,
+}
+
+fn parse_claude_questions(input: &Value) -> Vec<QuestionItem> {
+    let Some(arr) = input["questions"].as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|q| {
+            let prompt = q["question"].as_str()?.trim().to_string();
+            if prompt.is_empty() {
+                return None;
+            }
+            let header = q["header"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            let multi_select = q["multiSelect"].as_bool().unwrap_or(false);
+            let options: Vec<QuestionOption> = q["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| {
+                    let label = o["label"].as_str()?.trim().to_string();
+                    if label.is_empty() {
+                        return None;
+                    }
+                    let description = o["description"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let recommended = o["recommended"]
+                        .as_bool()
+                        .unwrap_or_else(|| label_is_recommended(&label));
+                    Some(QuestionOption { label, description, recommended })
+                })
+                .collect();
+            if options.is_empty() {
+                return None;
+            }
+            Some(QuestionItem {
+                id: prompt.clone(),
+                header,
+                prompt,
+                options,
+                multi_select,
+            })
+        })
+        .collect()
 }
 
 /// A 0600 file under `$AGL_HOME/run`, deleted when dropped. A hub's
@@ -139,19 +194,28 @@ impl ClaudeDriver {
         let stdout = child.stdout.take().unwrap();
         let tail = spawn_stderr_tail(child.stderr.take().unwrap());
         let pending: Arc<Mutex<HashMap<String, Value>>> = Arc::default();
+        let pending_questions: Arc<Mutex<HashMap<String, Value>>> = Arc::default();
 
         let gen = spec.generation;
         let _ = tx.send((gen, DriverMsg::NativeId(native_id)));
         let mut state = State { wrote_text: false, limit: spec.tool_output_limit, tasks: Vec::new() };
-        let (p, w, t2) = (pending.clone(), stdin.clone(), tx.clone());
+        let (p, pq, w, t2) = (pending.clone(), pending_questions.clone(), stdin.clone(), tx.clone());
         let reader = spawn_frame_reader(stdout, move |frame| {
             if frame["type"] == "control_request" {
                 let id = frame["request_id"].as_str().unwrap_or_default().to_string();
                 let req = &frame["request"];
                 if req["subtype"] == "can_use_tool" {
                     let input = req["input"].clone();
-                    p.lock().unwrap().insert(id.clone(), input.clone());
                     let tool = req["tool_name"].as_str().unwrap_or("tool").to_string();
+                    if tool == "AskUserQuestion" {
+                        let questions = parse_claude_questions(&input);
+                        if !questions.is_empty() {
+                            pq.lock().unwrap().insert(id.clone(), input);
+                            let _ = t2.send((gen, DriverMsg::Question(QuestionAsk { key: id, questions })));
+                            return;
+                        }
+                    }
+                    p.lock().unwrap().insert(id.clone(), input.clone());
                     let title = req["description"].as_str().or(req["display_name"].as_str()).unwrap_or(&tool).to_string();
                     let _ = t2.send((
                         gen,
@@ -175,8 +239,12 @@ impl ClaudeDriver {
             }
             if frame["type"] == "control_cancel_request" {
                 if let Some(id) = frame["request_id"].as_str() {
-                    p.lock().unwrap().remove(id);
-                    let _ = t2.send((gen, DriverMsg::PermissionCancelled(id.to_string())));
+                    if p.lock().unwrap().remove(id).is_some() {
+                        let _ = t2.send((gen, DriverMsg::PermissionCancelled(id.to_string())));
+                    }
+                    if pq.lock().unwrap().remove(id).is_some() {
+                        let _ = t2.send((gen, DriverMsg::QuestionCancelled(id.to_string())));
+                    }
                 }
                 return;
             }
@@ -189,7 +257,7 @@ impl ClaudeDriver {
             let reason = tail.lock().unwrap().join("\n");
             let _ = tx.send((gen, DriverMsg::Exited(reason)));
         });
-        let d = ClaudeDriver { child, stdin, req_seq: 0, pending, _instructions: instructions };
+        let d = ClaudeDriver { child, stdin, req_seq: 0, pending, pending_questions, _instructions: instructions };
         // Claude initializes (MCP servers, hooks, settings) lazily on the
         // first input; ask now so a warmed session is really warm.
         d.write(json!({"type": "control_request", "request_id": "agl-init", "request": {"subtype": "initialize", "hooks": null}})).await?;
@@ -226,6 +294,31 @@ impl ClaudeDriver {
             Decision::Allow => json!({"behavior": "allow", "updatedInput": input}),
             Decision::AllowSession => json!({"behavior": "allow", "updatedInput": input}),
             Decision::Deny => json!({"behavior": "deny", "message": "The user denied this action."}),
+        };
+        self.write(json!({"type": "control_response", "response": {"subtype": "success", "request_id": key, "response": response}}))
+            .await
+    }
+
+    pub async fn respond_question(
+        &mut self,
+        key: &str,
+        answers: Option<HashMap<String, Vec<String>>>,
+    ) -> Result<()> {
+        let Some(mut input) = self.pending_questions.lock().unwrap().remove(key) else {
+            return Ok(());
+        };
+        let response = match answers {
+            Some(map) => {
+                let mut formatted = serde_json::Map::new();
+                for (q_key, vals) in map {
+                    formatted.insert(q_key, Value::String(vals.join(", ")));
+                }
+                if let Some(obj) = input.as_object_mut() {
+                    obj.insert("answers".into(), Value::Object(formatted));
+                }
+                json!({"behavior": "allow", "updatedInput": input})
+            }
+            None => json!({"behavior": "deny", "message": "The user did not answer the question."}),
         };
         self.write(json!({"type": "control_response", "response": {"subtype": "success", "request_id": key, "response": response}}))
             .await
@@ -562,5 +655,28 @@ mod tests {
 
         let done = json!({"type": "result", "is_error": false, "result": "All tests pass."});
         assert!(matches!(&s.map(&done)[0], DriverMsg::TurnDone { text: Some(t), .. } if t == "All tests pass."), "the result text is the final answer");
+    }
+
+    #[test]
+    fn parses_ask_user_question_input() {
+        let input = json!({
+            "questions": [{
+                "question": "Which database should we use?",
+                "header": "Database",
+                "multiSelect": false,
+                "options": [
+                    {"label": "PostgreSQL (Recommended)", "description": "Production default"},
+                    {"label": "SQLite", "description": "Local file"}
+                ]
+            }]
+        });
+        let qs = parse_claude_questions(&input);
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].id, "Which database should we use?");
+        assert_eq!(qs[0].header.as_deref(), Some("Database"));
+        assert!(!qs[0].multi_select);
+        assert_eq!(qs[0].options.len(), 2);
+        assert!(qs[0].options[0].recommended);
+        assert!(!qs[0].options[1].recommended);
     }
 }
