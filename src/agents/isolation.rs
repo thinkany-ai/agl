@@ -77,6 +77,78 @@ pub fn home_for(def: &AgentDef) -> Option<PathBuf> {
     }
 }
 
+/// The home to use when resuming `native_id` for a hub with `isolated_agents`:
+/// returns the isolated home if `native_id` already exists there (for instance
+/// after a session expired past TTL or a hub URL changed), otherwise None so a
+/// conversation from the person's own home stays there.
+pub fn home_for_resume(def: &AgentDef, native_id: &str) -> Option<PathBuf> {
+    let home = home_for(def)?;
+    contains_native_session(def, &home, native_id).then_some(home)
+}
+
+/// Whether `native_id` already has a stored conversation inside the isolated
+/// `home` for `def`.
+pub(crate) fn contains_native_session(def: &AgentDef, home: &Path, native_id: &str) -> bool {
+    let id = native_id.trim();
+    if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") || !home.is_dir() {
+        return false;
+    }
+    match (isolation(def), def.protocol, def.id.as_str()) {
+        (Some(Isolation::Home), Protocol::Codex, _) => dir_contains_name(&home.join("sessions"), id, 6),
+        (Some(Isolation::Home), Protocol::Claude, _) => dir_contains_name(&home.join("projects"), id, 6),
+        (Some(Isolation::Sessions), Protocol::Pi, "pi") => dir_contains_name(&home.join("sessions"), id, 6),
+        (Some(Isolation::Sessions), Protocol::Acp, "omp" | "kiro") => dir_contains_name(&home.join("sessions"), id, 6),
+        (Some(Isolation::Sessions), Protocol::Acp, "antigravity") => dir_contains_name(home, id, 6),
+        (Some(Isolation::Sessions), Protocol::Acp, "opencode") => file_contains_bytes(&home.join("opencode.db"), id.as_bytes()),
+        _ => false,
+    }
+}
+
+fn dir_contains_name(root: &Path, needle: &str, max_depth: usize) -> bool {
+    if max_depth == 0 || !root.is_dir() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else { return false };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().contains(needle) {
+            return true;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if ft.is_dir() && !ft.is_symlink() && dir_contains_name(&entry.path(), needle, max_depth - 1) {
+            return true;
+        }
+    }
+    false
+}
+
+fn file_contains_bytes(path: &Path, needle: &[u8]) -> bool {
+    use std::io::Read;
+    if needle.is_empty() || !path.is_file() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let overlap = needle.len().saturating_sub(1);
+    let mut buf = vec![0u8; 64 * 1024 + overlap];
+    let mut carry = 0usize;
+    loop {
+        let Ok(n) = file.read(&mut buf[carry..]) else { return false };
+        if n == 0 {
+            return false;
+        }
+        let filled = carry + n;
+        if buf[..filled].windows(needle.len()).any(|w| w == needle) {
+            return true;
+        }
+        if overlap == 0 {
+            carry = 0;
+        } else {
+            let keep = filled.min(overlap);
+            buf.copy_within(filled - keep..filled, 0);
+            carry = keep;
+        }
+    }
+}
+
 /// Where a model-list probe of `def` keeps its throwaway session: agents
 /// that can only close one, not delete it, would otherwise leave an empty
 /// conversation in the person's history each time a hub refreshes models.
@@ -390,5 +462,34 @@ mod tests {
         assert!(env(&agent("gemini"), &home).is_empty());
         assert!(home_for(&agent("gemini")).is_none() && home_for(&agent("cursor")).is_none());
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn resume_finds_native_sessions_in_isolated_homes() {
+        let codex_home = dir("resume-codex");
+        let rollout_dir = codex_home.join("sessions/2026/12/07");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let tid = "01a24e8b-860a-7e40-a34b-dfb90231690b";
+        std::fs::write(rollout_dir.join(format!("rollout-2026-12-07T11-28-17-{tid}.jsonl")), "{}\n").unwrap();
+        assert!(contains_native_session(&agent("codex"), &codex_home, tid));
+        assert!(!contains_native_session(&agent("codex"), &codex_home, "01a20000-0000-0000-0000-000000000000"));
+        assert!(!contains_native_session(&agent("codex"), &codex_home, "../etc/passwd"));
+        assert!(!contains_native_session(&agent("codex"), &codex_home, ""));
+
+        let claude_home = dir("resume-claude");
+        let proj = claude_home.join("projects/-Users-me-work");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join("sess-abc-123.jsonl"), "{}\n").unwrap();
+        assert!(contains_native_session(&agent("claude"), &claude_home, "sess-abc-123"));
+        assert!(!contains_native_session(&agent("claude"), &claude_home, "sess-other"));
+
+        let opencode_home = dir("resume-opencode");
+        std::fs::write(opencode_home.join("opencode.db"), b"SQLite format 3\0...ses_xyz789...").unwrap();
+        assert!(contains_native_session(&agent("opencode"), &opencode_home, "ses_xyz789"));
+        assert!(!contains_native_session(&agent("opencode"), &opencode_home, "ses_missing"));
+
+        std::fs::remove_dir_all(&codex_home).unwrap();
+        std::fs::remove_dir_all(&claude_home).unwrap();
+        std::fs::remove_dir_all(&opencode_home).unwrap();
     }
 }
