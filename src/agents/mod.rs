@@ -784,6 +784,7 @@ pub(crate) async fn kill_tree(child: &mut tokio::process::Child) {
         {
             let _ = tokio::process::Command::new("taskkill")
                 .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .creation_flags(shellenv::CREATE_NO_WINDOW)
                 .output()
                 .await;
         }

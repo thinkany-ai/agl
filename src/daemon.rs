@@ -388,12 +388,11 @@ pub(crate) fn pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         // `tasklist` lists the process by its id while it runs; if it cannot
         // be asked, assume it still runs, as before.
         match std::process::Command::new("tasklist")
             .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-            .creation_flags(CREATE_NO_WINDOW)
+            .creation_flags(crate::shellenv::CREATE_NO_WINDOW)
             .output()
         {
             Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")),

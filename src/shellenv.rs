@@ -23,7 +23,7 @@ const MARKER: &str = "__agl_env__";
 /// Windows: start a console program without a window (none flashes up
 /// under a GUI app).
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Credential/config variables worth importing from the login shell.
 const IMPORT_PREFIXES: &[&str] = &[
