@@ -212,6 +212,10 @@ pub fn sessions_path() -> PathBuf {
     home().join("sessions.json")
 }
 
+pub fn models_cache_path() -> PathBuf {
+    home().join("models-cache.json")
+}
+
 pub fn log_path() -> PathBuf {
     home().join("daemon.log")
 }
