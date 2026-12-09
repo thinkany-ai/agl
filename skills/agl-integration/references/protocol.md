@@ -49,32 +49,45 @@ Delivery:
 - **Requests, hub → machine.** Give each queued request a cursor that
   increases per machine. `poll` returns the oldest unacknowledged ones and
   `cursor`, the last cursor returned (or `ack` when there are none). The
-  machine sends that back as `ack` on its next poll; drop everything up to
-  it. Anything not yet acknowledged is delivered again, and the machine
-  answers a request id it has already run from a cache instead of running it
-  twice, so redelivering is always safe.
-- **Size limit.** If something in front of you refuses large bodies (an AWS
-  WAF stops at 8 KiB), say so with `max_body` (bytes, 1024 to 262144) when
-  pairing and on polls. The machine keeps every request under it and sends a
-  message too large for it as `part {id, index, count, data}` messages:
-  `data` is base64 of the message JSON's bytes from `index` of `count` equal
-  slices. Keep the parts of an `id` (they can reach different instances),
+  machine sends that back as `ack` on its next poll so `poll` only returns
+  cursors above `ack`; retain a request until its `response` arrives (and
+  re-queue unanswered requests above `ack` when a reconnect `hello` reports
+  the same `started_at`) so a link drop between `poll` and `send` never
+  strands an in-flight step. The machine answers a request id it has already
+  run from a cache instead of running it twice, so redelivering is always safe.
+- **Size limit and framing.** If something in front of you refuses large
+  bodies, say so with `max_body` (bytes, 1024 to 262144) when pairing and on
+  polls; until `pair` or `poll` announces one, the machine defaults to 6 KiB.
+  The machine keeps every `/machine/send` request under the limit and wraps
+  every message as `part {id, index, count, data}` (`count: 1` when it fits in
+  one request) so raw code or paths in payloads never trip content-filtering
+  proxies: `data` is base64 of the message JSON's bytes from `index` of
+  `count` slices. When `count === 1`, decode `data` directly in memory; when
+  `count > 1`, keep the parts of an `id` (they can reach different instances),
   join them in `index` order once all are there, and read the result as the
   message it is. Responses to the machine are not limited.
-- **Messages, machine → hub.** Batches of up to 500 messages or 256 KiB; a
-  batch that failed is sent again. Drop a `response` whose `id` you no longer
-  wait for, and an `event` whose `seq` is not above the last one you have for
-  its `session_id`.
+- **Messages, machine → hub.** Batches of up to 500 messages or `max_body`
+  (256 KiB when unset); unsent frames and responses survive reconnects and are
+  drained only after `/machine/send` returns 2xx. A multi-frame batch rejected
+  with a permanent 4xx is split and sent frame-by-frame; a `413` halves the
+  effective body limit (down to 1 KiB) and re-slices the message in place; a
+  single frame still rejected with a permanent 4xx is handled without tearing
+  down the link (rejected events are dropped, and rejected responses are
+  replaced in cache and on the wire with a compact error response). Drop a
+  `response` whose `id` you no longer wait for, and an `event` whose `seq` is
+  not above the last one you have for its `session_id`.
 - **Presence.** A machine is online from its `hello` while it keeps polling.
   It polls again as soon as a poll returns, so mark it offline when no poll
   has been open for about 60 s.
 - **Errors.** 401 on any call means the token is revoked: the machine
-  stops retrying and reports `unauthorized … run agl connect again`. A 403
-  is retried like any other error (WAFs and proxies send it too); on `pair`,
-  401 and 403 both refuse the code for good. 409 on
-  `poll` means you have no `hello` for it (for instance after a restart): the
-  machine reconnects and sends `hello` again. Anything else is retried with
-  backoff up to 30 s, starting over at 1 s once a link that was up drops.
+  stops retrying and reports `unauthorized … run agl connect again`; on `pair`,
+  401 and 403 both refuse the code for good. 409 on `poll` or `send` means you
+  have no `hello` for it (for instance after a restart): the machine
+  immediately reconnects and sends `hello` again. Other permanent 4xx responses
+  on `send` (400, 403, 413, 422, …) keep the link open and degrade only the
+  offending frame as above. Network errors, 5xx, 408 and 429 retry in place and
+  then reconnect with backoff up to 30 s, starting over at 1 s once a link that
+  was up drops.
 
 The state this needs (the request queue with cursors, the last `seq` per
 session, the last poll time) fits in a database or Redis, so any instance

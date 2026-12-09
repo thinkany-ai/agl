@@ -36,9 +36,12 @@ use crate::session::Origin;
 /// How long the hub may hold a poll open.
 pub const POLL_WAIT_MS: u64 = 25_000;
 /// Limits of one `send` batch: messages, and body bytes unless the hub
-/// asks for less.
+/// asks for less. Start conservative until a poll says otherwise so the
+/// opening `hello` fits behind an 8 KiB entry WAF even before `max_body` is
+/// saved in the config.
 const BATCH_MAX: usize = 500;
 const BODY_MAX: usize = 256 * 1024;
+const BODY_DEFAULT: usize = 6 * 1024;
 /// Below this a hub's limit is not usable.
 const BODY_MIN: usize = 1024;
 /// `{"messages":[` … `]}`.
@@ -48,6 +51,15 @@ const PART_OVERHEAD: usize = 160;
 /// How long a batch waits for more output once it has some.
 const BATCH_WINDOW: Duration = Duration::from_millis(50);
 const SEND_ATTEMPTS: u32 = 3;
+/// Attempts on a single frame hitting a deterministic 4xx before replacing/dropping it
+/// in place without tearing down the link.
+const PERMANENT_4XX_ATTEMPTS: u32 = 2;
+/// Healthy-`hello` connection cycles a single poison frame may fail with `HTTP 500`
+/// before degrading to an error response (real outages fail `hello` first and never count).
+const MAX_POISON_500_CYCLES: u8 = 3;
+/// Max queued event frames retained across transient send stalls; responses
+/// are never dropped by this cap.
+const PENDING_EVENT_CAP: usize = 2048;
 /// Request ids remembered for redelivery.
 const SEEN_CAP: usize = 1024;
 
@@ -63,12 +75,82 @@ impl std::fmt::Display for Unauthorized {
 
 impl std::error::Error for Unauthorized {}
 
-/// What a link has received and answered; survives reconnects so requests
-/// redelivered after one are neither lost nor run twice.
-#[derive(Default)]
+/// An HTTP failure from `POST <path>` carrying its status code.
+#[derive(Debug)]
+struct HttpStatusError {
+    path: String,
+    status: reqwest::StatusCode,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "POST {}: HTTP {}", self.path, self.status)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+fn http_status(e: &anyhow::Error) -> Option<reqwest::StatusCode> {
+    e.chain().find_map(|c| c.downcast_ref::<HttpStatusError>().map(|h| h.status))
+}
+
+/// `409 Conflict`: the hub lost this machine's session state and requires a fresh `hello`.
+fn is_conflict_409(e: &anyhow::Error) -> bool {
+    http_status(e) == Some(reqwest::StatusCode::CONFLICT)
+}
+
+/// Whether `e` is a deterministic payload rejection (`400..500` other than `401`, `408`,
+/// `409`, `429`) where the link itself is healthy and disconnecting to resend `hello`
+/// would only cause a reconnect loop without fixing the frame.
+fn is_permanent_4xx(e: &anyhow::Error) -> bool {
+    http_status(e).is_some_and(|s| {
+        let code = s.as_u16();
+        (400..500).contains(&code) && !matches!(code, 401 | 408 | 409 | 429)
+    })
+}
+
+/// One encoded `WireMsg::Part` waiting to be acknowledged by `/machine/send`.
+#[derive(Clone, Debug)]
+struct QueuedFrame {
+    group_id: u64,
+    json: String,
+    source: Arc<WireMsg>,
+    response_id: Option<String>,
+    synthetic_error: bool,
+    server_500_cycles: u8,
+}
+
+/// What a link has received, answered, and queued to send; survives reconnects
+/// so neither in-flight replies nor unsent batches are lost when a connection drops.
 pub struct State {
     ack: Option<u64>,
     seen: Arc<Mutex<Seen>>,
+    out_tx: mpsc::UnboundedSender<WireMsg>,
+    out_rx: mpsc::UnboundedReceiver<WireMsg>,
+    pending: VecDeque<QueuedFrame>,
+    next_group_id: u64,
+    single_step: bool,
+    max_body: Option<usize>,
+    /// Upper bound discovered from `413 Payload Too Large` responses so a proxy
+    /// tighter than the hub's announced `max_body` is respected on future sends.
+    proxy_cap: Arc<AtomicUsize>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        Self {
+            ack: None,
+            seen: Arc::default(),
+            out_tx,
+            out_rx,
+            pending: VecDeque::new(),
+            next_group_id: 1,
+            single_step: false,
+            max_body: None,
+            proxy_cap: Arc::new(AtomicUsize::new(BODY_MAX)),
+        }
+    }
 }
 
 /// Request id -> its reply once there is one (None while it runs).
@@ -155,7 +237,7 @@ impl Http {
             return Err(anyhow::Error::new(Unauthorized).context(format!("POST {path}")));
         }
         if !status.is_success() {
-            bail!("POST {path}: HTTP {status}");
+            return Err(anyhow::Error::new(HttpStatusError { path: path.to_string(), status }));
         }
         let text = resp.text().await.with_context(|| format!("POST {path}"))?;
         if text.trim().is_empty() {
@@ -175,22 +257,50 @@ pub async fn connect_once(d: &Arc<Daemon>, link: &HubLink, kind: &str, secret: &
         return store_token(d, hub, token.to_string(), body_limit(&r));
     }
     let http = Http::new(hub, &cfg.machine_id, Some(secret.to_string()))?;
-    let limit = Arc::new(AtomicUsize::new(link.max_body.map_or(BODY_MAX, |n| n.clamp(BODY_MIN, BODY_MAX))));
+    let cap = state.proxy_cap.load(Ordering::Relaxed);
+    let initial = state
+        .max_body
+        .or(link.max_body)
+        .unwrap_or(BODY_DEFAULT)
+        .min(cap)
+        .clamp(BODY_MIN, BODY_MAX);
+    let limit = Arc::new(AtomicUsize::new(initial));
     // Subscribe before `hello` so no event falls in between.
     let bus = d.mgr.bus.subscribe();
     let hello = WireMsg::Hello { machine: machine_info(&cfg, &crate::session::Origin::Hub { url: hub.to_string(), share_local: false }).await };
     // In parts too if it must: a machine with many agents says a lot.
     for body in batches(&mut encode(&hello, limit.load(Ordering::Relaxed))?.into(), limit.load(Ordering::Relaxed)) {
-        http.post_raw("/machine/send", body, Duration::from_secs(30)).await?;
+        let attempted_len = body.len();
+        if let Err(e) = http.post_raw("/machine/send", body, Duration::from_secs(30)).await {
+            if http_status(&e) == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE) {
+                let cur = limit.load(Ordering::Relaxed);
+                if cur > BODY_MIN && attempted_len > BODY_MIN {
+                    let shrunk = (cur.min(attempted_len) / 2).max(BODY_MIN);
+                    state.proxy_cap.fetch_min(shrunk, Ordering::Relaxed);
+                }
+            }
+            return Err(e);
+        }
     }
     set_status(d, hub, "connected");
     eprintln!("hub link {hub}: connected (http)");
 
+    let State {
+        ack,
+        seen,
+        out_tx,
+        out_rx,
+        pending,
+        next_group_id,
+        single_step,
+        max_body,
+        proxy_cap,
+    } = state;
     let origin = Origin::Hub { url: hub.clone(), share_local: link.share_local };
-    let (out_tx, out_rx) = mpsc::unbounded_channel::<WireMsg>();
+    let out = out_tx.clone();
     tokio::select! {
-        r = poll_loop(d, &http, &origin, out_tx, state, &limit) => r,
-        r = send_loop(d, &http, &origin, out_rx, bus, &limit) => r,
+        r = poll_loop(d, &http, &origin, link.max_body, out, ack, seen, max_body, proxy_cap, &limit) => r,
+        r = send_loop(d, &http, &origin, out_rx, pending, next_group_id, single_step, seen, proxy_cap, bus, &limit) => r,
     }
 }
 
@@ -199,16 +309,21 @@ fn body_limit(v: &Value) -> Option<usize> {
     v["max_body"].as_u64().map(|n| (n as usize).clamp(BODY_MIN, BODY_MAX))
 }
 
-/// A message as JSON, or as parts that each fit a request of `limit` bytes.
+/// Encode every outbound message as base64 `WireMsg::Part` frames that each fit
+/// a request of `limit` bytes. Even small messages go as a single `count: 1`
+/// part so source code, shell snippets, relative imports (`../../../`), and
+/// SQL/HTML text in agent events or responses never trip content WAF rules in
+/// front of `/machine/send`.
 fn encode(msg: &WireMsg, limit: usize) -> Result<Vec<String>> {
     let json = serde_json::to_string(msg)?;
-    if json.len() + ENVELOPE <= limit {
-        return Ok(vec![json]);
-    }
     let per_part = (limit - ENVELOPE - PART_OVERHEAD) / 4 * 3;
     let bytes = json.as_bytes();
-    let count = bytes.len().div_ceil(per_part);
+    let count = bytes.len().div_ceil(per_part).max(1);
     let id = uuid::Uuid::new_v4().simple().to_string();
+    if bytes.is_empty() {
+        let part = WireMsg::Part { id, index: 0, count: 1, data: String::new() };
+        return Ok(vec![serde_json::to_string(&part)?]);
+    }
     bytes
         .chunks(per_part)
         .enumerate()
@@ -222,6 +337,149 @@ fn encode(msg: &WireMsg, limit: usize) -> Result<Vec<String>> {
             Ok(serde_json::to_string(&part)?)
         })
         .collect()
+}
+
+fn response_id_of(msg: &WireMsg) -> Option<String> {
+    match msg {
+        WireMsg::Response { id, .. } => Some(id.clone()),
+        _ => None,
+    }
+}
+
+/// Queue one outbound message onto `pending`. Responses are always retained;
+/// events respect `PENDING_EVENT_CAP` so prolonged outages cannot grow memory
+/// without bound (the hub resyncs missed events from `session.history`).
+fn push_pending(
+    pending: &mut VecDeque<QueuedFrame>,
+    next_group_id: &mut u64,
+    msg: &WireMsg,
+    limit: usize,
+) -> Result<()> {
+    let response_id = response_id_of(msg);
+    if response_id.is_none() && pending.iter().filter(|f| f.response_id.is_none()).count() >= PENDING_EVENT_CAP {
+        return Ok(());
+    }
+    let group_id = *next_group_id;
+    *next_group_id += 1;
+    let source = Arc::new(msg.clone());
+    for json in encode(msg, limit)? {
+        pending.push_back(QueuedFrame {
+            group_id,
+            json,
+            source: source.clone(),
+            response_id: response_id.clone(),
+            synthetic_error: false,
+            server_500_cycles: 0,
+        });
+    }
+    Ok(())
+}
+
+/// Re-slice the front message group into smaller `WireMsg::Part` frames after a
+/// `413 Payload Too Large` response, replacing any remaining frames of that group
+/// in place without dropping the message.
+fn reencode_front_group(pending: &mut VecDeque<QueuedFrame>, new_limit: usize) -> Result<()> {
+    let Some(front) = pending.front().cloned() else { return Ok(()) };
+    pending.retain(|f| f.group_id != front.group_id);
+    let frames = encode(&front.source, new_limit)?;
+    for json in frames.into_iter().rev() {
+        pending.push_front(QueuedFrame {
+            group_id: front.group_id,
+            json,
+            source: front.source.clone(),
+            response_id: front.response_id.clone(),
+            synthetic_error: front.synthetic_error,
+            server_500_cycles: front.server_500_cycles,
+        });
+    }
+    Ok(())
+}
+
+/// Drop all frames of the front message group after a deterministic rejection.
+/// For a non-synthetic `WireMsg::Response`, overwrite its `Seen` cache slot and
+/// prepend a compact error response so the hub fails the command immediately
+/// instead of hanging or re-queueing it on reconnect. Returns `false` only if
+/// a synthetic error response itself was rejected.
+fn reject_front_group(
+    pending: &mut VecDeque<QueuedFrame>,
+    next_group_id: &mut u64,
+    seen: &Arc<Mutex<Seen>>,
+    origin_tag: &str,
+    reason: String,
+    limit: usize,
+) -> Result<bool> {
+    let Some(front) = pending.front().cloned() else { return Ok(true) };
+    pending.retain(|f| f.group_id != front.group_id);
+    if front.synthetic_error {
+        eprintln!(
+            "hub link {origin_tag}: synthetic error response for {:?} was also rejected ({reason})",
+            front.response_id
+        );
+        return Ok(false);
+    }
+    if let Some(req_id) = front.response_id {
+        eprintln!("hub link {origin_tag}: response `{req_id}` failed to send, returning error reply ({reason})");
+        let fallback = WireMsg::Response {
+            id: req_id.clone(),
+            result: None,
+            error: Some(reason),
+        };
+        seen.lock().unwrap().finish(&req_id, &fallback);
+        let group_id = *next_group_id;
+        *next_group_id += 1;
+        let source = Arc::new(fallback.clone());
+        for json in encode(&fallback, limit.clamp(BODY_MIN, BODY_MAX))?.into_iter().rev() {
+            pending.push_front(QueuedFrame {
+                group_id,
+                json,
+                source: source.clone(),
+                response_id: Some(req_id.clone()),
+                synthetic_error: true,
+                server_500_cycles: 0,
+            });
+        }
+    } else {
+        eprintln!("hub link {origin_tag}: dropping rejected event frame ({reason})");
+    }
+    Ok(true)
+}
+
+/// Record one `HTTP 500` send failure cycle on the front message group (called
+/// only after `hello` succeeded on the current connection). Returns `true` when
+/// the group has reached `MAX_POISON_500_CYCLES`.
+fn bump_front_500_cycle(pending: &mut VecDeque<QueuedFrame>) -> bool {
+    let Some(gid) = pending.front().map(|f| f.group_id) else { return false };
+    let mut poisoned = false;
+    for f in pending.iter_mut() {
+        if f.group_id == gid {
+            f.server_500_cycles = f.server_500_cycles.saturating_add(1);
+            if f.server_500_cycles >= MAX_POISON_500_CYCLES {
+                poisoned = true;
+            }
+        }
+    }
+    poisoned
+}
+
+/// Peek up to `max_frames` frames from the front of `pending` into one request
+/// body of at most `limit` bytes without removing them yet; callers drain
+/// `..taken` only after `/machine/send` succeeds.
+fn peek_batch(pending: &VecDeque<QueuedFrame>, limit: usize, max_frames: usize) -> (String, usize) {
+    let mut body = String::from("{\"messages\":[");
+    let mut taken = 0;
+    let cap = max_frames.clamp(1, BATCH_MAX);
+    for frame in pending {
+        if taken > 0 && (taken >= cap || body.len() + frame.json.len() + 1 + 2 > limit) {
+            break;
+        }
+        if taken > 0 {
+            body.push(',');
+        }
+        body.push_str(&frame.json);
+        taken += 1;
+    }
+    body.push_str("]}");
+    (body, taken)
 }
 
 /// Take encoded messages off the front of `queue` into request bodies of at
@@ -254,17 +512,34 @@ fn next_batch(queue: &mut VecDeque<String>, limit: usize) -> String {
 
 /// Receive the hub's requests and run them. Each poll acknowledges the
 /// previous one's messages.
-async fn poll_loop(d: &Arc<Daemon>, http: &Http, origin: &Origin, out: mpsc::UnboundedSender<WireMsg>, state: &mut State, limit: &AtomicUsize) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn poll_loop(
+    d: &Arc<Daemon>,
+    http: &Http,
+    origin: &Origin,
+    configured_max_body: Option<usize>,
+    out: mpsc::UnboundedSender<WireMsg>,
+    ack: &mut Option<u64>,
+    seen: &Arc<Mutex<Seen>>,
+    max_body: &mut Option<usize>,
+    proxy_cap: &Arc<AtomicUsize>,
+    limit: &AtomicUsize,
+) -> Result<()> {
     loop {
         let r = http
-            .post("/machine/poll", &json!({"ack": state.ack, "wait_ms": POLL_WAIT_MS}), Duration::from_millis(POLL_WAIT_MS + 15_000))
+            .post("/machine/poll", &json!({"ack": *ack, "wait_ms": POLL_WAIT_MS}), Duration::from_millis(POLL_WAIT_MS + 15_000))
             .await?;
-        if let Some(n) = body_limit(&r) {
-            limit.store(n, Ordering::Relaxed);
-        }
+        let announced = body_limit(&r);
+        *max_body = announced;
+        let effective = announced
+            .or(configured_max_body)
+            .unwrap_or(BODY_MAX)
+            .min(proxy_cap.load(Ordering::Relaxed))
+            .clamp(BODY_MIN, BODY_MAX);
+        limit.store(effective, Ordering::Relaxed);
         for m in r["messages"].as_array().into_iter().flatten() {
             let Ok(WireMsg::Request { id, method, params }) = serde_json::from_value::<WireMsg>(m.clone()) else { continue };
-            match state.seen.lock().unwrap().begin(&id) {
+            match seen.lock().unwrap().begin(&id) {
                 // Redelivered: answer again, or let the running one answer.
                 Some(Some(reply)) => {
                     let _ = out.send(reply);
@@ -273,7 +548,7 @@ async fn poll_loop(d: &Arc<Daemon>, http: &Http, origin: &Origin, out: mpsc::Unb
                 Some(None) => continue,
                 None => {}
             }
-            let (d, out, origin, seen) = (d.clone(), out.clone(), origin.clone(), state.seen.clone());
+            let (d, out, origin, seen) = (d.clone(), out.clone(), origin.clone(), seen.clone());
             tokio::spawn(async move {
                 let reply = WireMsg::reply(id.clone(), dispatch(&d, &method, params, &origin).await);
                 seen.lock().unwrap().finish(&id, &reply);
@@ -281,47 +556,138 @@ async fn poll_loop(d: &Arc<Daemon>, http: &Http, origin: &Origin, out: mpsc::Unb
             });
         }
         if let Some(c) = r["cursor"].as_u64() {
-            state.ack = Some(c);
+            *ack = Some(c);
         }
     }
 }
 
+enum SendFailure {
+    SplitBatch,
+    PayloadTooLarge,
+    Permanent4xx,
+    Transient,
+}
+
 /// Post responses and the visible sessions' events in batches, in order.
+/// Unsent frames remain in `pending` across reconnects until `/machine/send`
+/// returns 2xx.
+#[allow(clippy::too_many_arguments)]
 async fn send_loop(
     d: &Arc<Daemon>,
     http: &Http,
     origin: &Origin,
-    mut out: mpsc::UnboundedReceiver<WireMsg>,
+    out: &mut mpsc::UnboundedReceiver<WireMsg>,
+    pending: &mut VecDeque<QueuedFrame>,
+    next_group_id: &mut u64,
+    single_step: &mut bool,
+    seen: &Arc<Mutex<Seen>>,
+    proxy_cap: &Arc<AtomicUsize>,
     mut bus: broadcast::Receiver<EventEnvelope>,
     limit: &AtomicUsize,
 ) -> Result<()> {
-    let mut queue: VecDeque<String> = VecDeque::new();
     loop {
         let max = limit.load(Ordering::Relaxed);
-        if queue.is_empty() {
-            let m = next_out(d, origin, &mut out, &mut bus).await?;
-            queue.extend(encode(&m, max)?);
+        if pending.is_empty() {
+            let m = next_out(d, origin, out, &mut bus).await?;
+            push_pending(pending, next_group_id, &m, max)?;
         }
-        // A burst of deltas goes out as one request.
-        let window = tokio::time::Instant::now() + BATCH_WINDOW;
-        while queue.len() < BATCH_MAX && queue.iter().map(String::len).sum::<usize>() < max {
-            match tokio::time::timeout_at(window, next_out(d, origin, &mut out, &mut bus)).await {
-                Ok(m) => queue.extend(encode(&m?, max)?),
-                Err(_) => break,
+        if !*single_step {
+            // A burst of deltas goes out as one request.
+            let window = tokio::time::Instant::now() + BATCH_WINDOW;
+            while pending.len() < BATCH_MAX && pending.iter().map(|f| f.json.len()).sum::<usize>() < max {
+                match tokio::time::timeout_at(window, next_out(d, origin, out, &mut bus)).await {
+                    Ok(m) => push_pending(pending, next_group_id, &m?, max)?,
+                    Err(_) => break,
+                }
             }
         }
-        let body = next_batch(&mut queue, max);
+        let (body, taken) = peek_batch(pending, max, if *single_step { 1 } else { BATCH_MAX });
+        let attempted_len = body.len();
         let mut attempt = 1;
-        loop {
+        let err = loop {
             match http.post_raw("/machine/send", body.clone(), Duration::from_secs(30)).await {
-                Ok(_) => break,
-                Err(e) if attempt >= SEND_ATTEMPTS || e.chain().any(|c| c.is::<Unauthorized>()) => return Err(e),
+                Ok(_) => {
+                    pending.drain(..taken);
+                    break None;
+                }
+                Err(e) if e.chain().any(|c| c.is::<Unauthorized>()) || is_conflict_409(&e) => {
+                    return Err(e);
+                }
+                Err(e) if is_permanent_4xx(&e) && taken > 1 => {
+                    // Split a rejected multi-frame batch immediately so a bad
+                    // frame never takes neighbouring responses down with it.
+                    break Some((e, SendFailure::SplitBatch));
+                }
+                Err(e) if http_status(&e) == Some(reqwest::StatusCode::PAYLOAD_TOO_LARGE) => {
+                    break Some((e, SendFailure::PayloadTooLarge));
+                }
+                Err(e) if is_permanent_4xx(&e) => {
+                    if attempt >= PERMANENT_4XX_ATTEMPTS {
+                        break Some((e, SendFailure::Permanent4xx));
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    attempt += 1;
+                }
+                Err(e) if attempt >= SEND_ATTEMPTS => break Some((e, SendFailure::Transient)),
                 Err(_) => {
                     tokio::time::sleep(Duration::from_secs(attempt as u64)).await;
                     attempt += 1;
                 }
             }
+        };
+        if let Some((e, kind)) = err {
+            match kind {
+                SendFailure::SplitBatch => {
+                    *single_step = true;
+                    continue;
+                }
+                SendFailure::PayloadTooLarge => {
+                    let cur = limit.load(Ordering::Relaxed);
+                    if cur > BODY_MIN && attempted_len > BODY_MIN {
+                        let shrunk = (cur.min(attempted_len) / 2).max(BODY_MIN);
+                        proxy_cap.fetch_min(shrunk, Ordering::Relaxed);
+                        limit.store(shrunk, Ordering::Relaxed);
+                        reencode_front_group(pending, shrunk)?;
+                        *single_step = true;
+                        continue;
+                    }
+                    let status = http_status(&e).map_or(413, |s| s.as_u16());
+                    let reason = format!("response rejected by hub (HTTP {status})");
+                    if !reject_front_group(pending, next_group_id, seen, &origin.tag(), reason, BODY_MIN)? {
+                        return Err(e);
+                    }
+                    *single_step = !pending.is_empty();
+                    continue;
+                }
+                SendFailure::Permanent4xx => {
+                    let reason = match http_status(&e) {
+                        Some(s) => format!("response rejected by hub (HTTP {})", s.as_u16()),
+                        None => format!("response rejected by hub ({e})"),
+                    };
+                    if !reject_front_group(pending, next_group_id, seen, &origin.tag(), reason, max)? {
+                        return Err(e);
+                    }
+                    *single_step = !pending.is_empty();
+                    continue;
+                }
+                SendFailure::Transient => {
+                    if taken > 1 {
+                        *single_step = true;
+                    } else if http_status(&e) == Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+                        && bump_front_500_cycle(pending)
+                    {
+                        let reason = "response failed on hub (HTTP 500)".to_string();
+                        if !reject_front_group(pending, next_group_id, seen, &origin.tag(), reason, max)? {
+                            return Err(e);
+                        }
+                        *single_step = !pending.is_empty();
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
         }
+        *single_step = false;
     }
 }
 
@@ -333,6 +699,7 @@ async fn next_out(
 ) -> Result<WireMsg> {
     loop {
         tokio::select! {
+            biased;
             m = out.recv() => return m.context("link closed"),
             ev = bus.recv() => match ev {
                 // Only the sessions this hub may see.
@@ -359,8 +726,26 @@ mod tests {
     }
 
     #[test]
-    fn large_messages_go_in_parts_that_fit() {
+    fn small_and_large_messages_alike_go_as_base64_parts() {
         let limit = 2048;
+        // Small payload carrying WAF-sensitive substrings (`../../../`, `<script>`, SQL):
+        // must be base64-wrapped as a single `count: 1` part with zero plaintext leakage.
+        let waf_sensitive = WireMsg::Response {
+            id: "c:1:create".into(),
+            result: Some(json!({"output": "import x from '../../../_lib'; <script>SELECT * FROM users</script>"})),
+            error: None,
+        };
+        let small = encode(&waf_sensitive, 6144).unwrap();
+        assert_eq!(small.len(), 1);
+        assert!(!small[0].contains("../"), "plaintext path traversal leaked: {}", small[0]);
+        assert!(!small[0].contains("<script>"), "plaintext tag leaked: {}", small[0]);
+        assert!(!small[0].contains("SELECT"), "plaintext SQL leaked: {}", small[0]);
+        let Ok(WireMsg::Part { index: 0, count: 1, data, .. }) = serde_json::from_str::<WireMsg>(&small[0]) else {
+            panic!("small message must encode as a count=1 part: {}", small[0]);
+        };
+        let decoded: WireMsg = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(data).unwrap()).unwrap();
+        assert!(matches!(decoded, WireMsg::Response { id, .. } if id == "c:1:create"));
+
         let text = "x".repeat(10_000);
         let msg = WireMsg::Response { id: "r1".into(), result: Some(json!({"text": text})), error: None };
         let parts = encode(&msg, limit).unwrap();
@@ -380,6 +765,122 @@ mod tests {
             serde_json::from_str::<Value>(&body).unwrap();
         }
         assert_eq!(encode(&WireMsg::Paired { token: "t".into() }, limit).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pending_batches_remain_queued_until_acknowledged_and_split_on_4xx() {
+        let mut state = State::default();
+        let r1 = WireMsg::Response { id: "c:1:mkdir".into(), result: Some(json!({"exit_code": 0})), error: None };
+        let r2 = WireMsg::Response { id: "c:1:create".into(), result: Some(json!({"id": "s1"})), error: None };
+        push_pending(&mut state.pending, &mut state.next_group_id, &r1, 6144).unwrap();
+        push_pending(&mut state.pending, &mut state.next_group_id, &r2, 6144).unwrap();
+        assert_eq!(state.pending.len(), 2);
+
+        // Peeking a batch does not pop items if the HTTP POST subsequently fails.
+        let (body, taken) = peek_batch(&state.pending, 6144, BATCH_MAX);
+        assert_eq!(taken, 2);
+        assert!(body.len() <= 6144);
+        assert_eq!(state.pending.len(), 2, "failed send must leave frames queued for reconnect");
+
+        // Single-step mode isolates the front frame when a multi-frame batch gets a 4xx.
+        let (_, single_taken) = peek_batch(&state.pending, 6144, 1);
+        assert_eq!(single_taken, 1);
+        state.pending.drain(..single_taken);
+        assert_eq!(state.pending.len(), 1, "neighbouring response survives");
+
+        // Error classification distinguishes 409, permanent 4xx, and transient 5xx / 429.
+        let err_403 = anyhow::Error::new(HttpStatusError { path: "/machine/send".into(), status: reqwest::StatusCode::FORBIDDEN });
+        let err_409 = anyhow::Error::new(HttpStatusError { path: "/machine/send".into(), status: reqwest::StatusCode::CONFLICT });
+        let err_413 = anyhow::Error::new(HttpStatusError { path: "/machine/send".into(), status: reqwest::StatusCode::PAYLOAD_TOO_LARGE });
+        let err_429 = anyhow::Error::new(HttpStatusError { path: "/machine/send".into(), status: reqwest::StatusCode::TOO_MANY_REQUESTS });
+        let err_502 = anyhow::Error::new(HttpStatusError { path: "/machine/send".into(), status: reqwest::StatusCode::BAD_GATEWAY });
+        assert!(is_permanent_4xx(&err_403));
+        assert!(is_permanent_4xx(&err_413));
+        assert!(is_conflict_409(&err_409));
+        assert!(!is_permanent_4xx(&err_409));
+        assert!(!is_permanent_4xx(&err_429));
+        assert!(!is_permanent_4xx(&err_502));
+    }
+
+    #[test]
+    fn rejected_responses_reslice_on_413_degrade_to_error_reply_and_bound_poison_500() {
+        let mut state = State::default();
+        let big = WireMsg::Response {
+            id: "c:1:read".into(),
+            result: Some(json!({"content": "a".repeat(3600)})),
+            error: None,
+        };
+        let sibling = WireMsg::Response {
+            id: "c:2:stat".into(),
+            result: Some(json!({"exists": true})),
+            error: None,
+        };
+        {
+            let mut seen = state.seen.lock().unwrap();
+            seen.begin("c:1:read");
+            seen.finish("c:1:read", &big);
+        }
+        push_pending(&mut state.pending, &mut state.next_group_id, &big, 6144).unwrap();
+        push_pending(&mut state.pending, &mut state.next_group_id, &sibling, 6144).unwrap();
+        assert_eq!(state.pending.len(), 2);
+
+        // 1. `413` re-slices the front group into smaller chunks without touching `sibling`.
+        reencode_front_group(&mut state.pending, 1500).unwrap();
+        let c1_parts = state.pending.iter().filter(|f| f.response_id.as_deref() == Some("c:1:read")).count();
+        assert!(c1_parts > 1, "re-encoding at 1500B must split 3.6KB payload into multiple parts");
+        assert_eq!(state.pending.back().unwrap().response_id.as_deref(), Some("c:2:stat"));
+
+        // 2. Permanent 4xx on one part drops ALL parts of `c:1:read`, overwrites `Seen` with a
+        //    synthetic error response, prepends that compact error frame, and keeps `c:2:stat`.
+        let stayed_up = reject_front_group(
+            &mut state.pending,
+            &mut state.next_group_id,
+            &state.seen,
+            "hub",
+            "response rejected by hub (HTTP 403)".into(),
+            1500,
+        )
+        .unwrap();
+        assert!(stayed_up);
+        assert_eq!(state.pending.len(), 2);
+        let front = state.pending.front().unwrap();
+        assert!(front.synthetic_error);
+        assert_eq!(front.response_id.as_deref(), Some("c:1:read"));
+
+        let Ok(WireMsg::Part { count: 1, data, .. }) = serde_json::from_str::<WireMsg>(&front.json) else {
+            panic!("synthetic error response must fit in 1 part");
+        };
+        let decoded: WireMsg = serde_json::from_slice(&base64::engine::general_purpose::STANDARD.decode(data).unwrap()).unwrap();
+        assert!(matches!(
+            &decoded,
+            WireMsg::Response { id, result: None, error: Some(err) }
+                if id == "c:1:read" && err == "response rejected by hub (HTTP 403)"
+        ));
+        assert!(matches!(
+            state.seen.lock().unwrap().begin("c:1:read"),
+            Some(Some(WireMsg::Response { result: None, error: Some(err), .. }))
+                if err == "response rejected by hub (HTTP 403)"
+        ));
+
+        // 3. If even the synthetic error frame itself is rejected, drop it without recursing
+        //    and signal `false` so the caller surfaces the broken endpoint.
+        let stayed_up_second = reject_front_group(
+            &mut state.pending,
+            &mut state.next_group_id,
+            &state.seen,
+            "hub",
+            "response rejected by hub (HTTP 403)".into(),
+            1500,
+        )
+        .unwrap();
+        assert!(!stayed_up_second);
+        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending[0].response_id.as_deref(), Some("c:2:stat"));
+
+        // 4. Poison 500 strikes trigger only after `MAX_POISON_500_CYCLES` healthy-hello cycles.
+        assert!(!bump_front_500_cycle(&mut state.pending));
+        assert!(!bump_front_500_cycle(&mut state.pending));
+        assert!(bump_front_500_cycle(&mut state.pending));
     }
 
     #[test]
