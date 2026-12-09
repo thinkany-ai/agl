@@ -21,6 +21,7 @@ mod codex;
 pub mod icons;
 mod install;
 pub mod isolation;
+mod models_cache;
 mod oneshot;
 
 use std::collections::HashMap;
@@ -550,32 +551,72 @@ async fn version_of(p: &std::path::Path) -> Option<String> {
 
 /// Run a short command with the agent environment; stdout if it succeeded.
 pub(crate) async fn run_capture(bin: &std::path::Path, args: &[&str], timeout: Duration) -> Option<String> {
+    run_capture_checked(bin, args, timeout).await.ok()
+}
+
+/// Run a short command with the agent environment, returning stdout or a
+/// descriptive error on spawn failure, timeout or non-zero exit (including the
+/// stderr tail so callers can tell transient timeouts from auth failures).
+pub(crate) async fn run_capture_checked(bin: &std::path::Path, args: &[&str], timeout: Duration) -> Result<String> {
     let mut cmd = tokio::process::Command::new(bin);
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     shellenv::apply(&mut cmd);
-    let out = tokio::time::timeout(timeout, cmd.output()).await.ok()?.ok()?;
+    let label = if args.is_empty() {
+        bin.display().to_string()
+    } else {
+        format!("{} {}", bin.display(), args.join(" "))
+    };
+    let out = match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => bail!("failed to run `{label}`: {e}"),
+        Err(_) => bail!("timed out after {}s running `{label}`", timeout.as_secs()),
+    };
     if !out.status.success() {
-        return None;
+        let stderr = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(4096)]).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else {
+            String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(4096)]).trim().to_string()
+        };
+        let snippet: String = detail.chars().take(400).collect();
+        if snippet.is_empty() {
+            bail!("`{label}` exited with {}", out.status);
+        }
+        bail!("`{label}` exited with {}: {snippet}", out.status);
     }
-    Some(String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(2 << 20)]).into_owned())
+    Ok(String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(2 << 20)]).into_owned())
 }
 
 /// Turns one line of a CLI's model listing into a model entry.
 type LineParser = fn(&str) -> Option<Value>;
 
-/// Models an agent can run, without starting a conversation.
+/// Models an agent can run, without starting a conversation (uses local cache
+/// when fresh).
 pub async fn list_models(cfg: &Config, id: &str) -> Result<Value> {
+    list_models_with_options(cfg, id, false).await
+}
+
+/// Models an agent can run, optionally bypassing the local disk cache (`force`).
+pub async fn list_models_with_options(cfg: &Config, id: &str, force: bool) -> Result<Value> {
     let Some(d) = find_def(cfg, id) else { bail!("unknown agent `{id}`") };
-    let Some(bin) = find_binary(&d) else { bail!("agent `{id}` is not installed") };
-    let models: Vec<Value> = match d.protocol {
-        Protocol::Claude => claude::list_models(&bin).await,
-        Protocol::Codex => codex::list_models(&bin).await?,
-        Protocol::Acp => acp::list_models(&bin, &d).await?,
-        Protocol::Pi => oneshot::list_pi_models(&bin, &d).await,
+    let Some(bin) = find_binary(&d) else {
+        models_cache::remove(id);
+        bail!("agent `{id}` is not installed");
+    };
+    let fp = models_cache::fingerprint_of(&bin, &d);
+    models_cache::resolve(id, fp, force, || probe_models_live(bin, d)).await
+}
+
+async fn probe_models_live(bin: PathBuf, d: AgentDef) -> Result<Vec<Value>> {
+    match d.protocol {
+        Protocol::Claude => Ok(claude::list_models(&bin).await),
+        Protocol::Codex => codex::list_models(&bin).await,
+        Protocol::Acp => acp::list_models(&bin, &d).await,
+        Protocol::Pi => Ok(oneshot::list_pi_models(&bin, &d).await),
         _ => {
             let (args, parse): (&[&str], LineParser) = match d.id.as_str() {
                 "opencode" => (&["models"], |l| {
@@ -594,14 +635,28 @@ pub async fn list_models(cfg: &Config, id: &str) -> Result<Value> {
                 _ => (&[], |_| None),
             };
             if args.is_empty() {
-                vec![]
-            } else {
-                let out = run_capture(&bin, args, Duration::from_secs(15)).await.unwrap_or_default();
-                out.lines().map(str::trim).filter_map(parse).take(200).collect()
+                return Ok(vec![]);
             }
+            let out = run_models_cli_with_retry(&bin, args).await?;
+            Ok(out.lines().map(str::trim).filter_map(parse).take(300).collect())
         }
-    };
-    Ok(json!({"agent": id, "models": models}))
+    }
+}
+
+/// Run a CLI's model-listing subcommand with a 30s timeout and one short retry
+/// on transient (non-auth) failures.
+async fn run_models_cli_with_retry(bin: &std::path::Path, args: &[&str]) -> Result<String> {
+    let timeout = Duration::from_secs(30);
+    match run_capture_checked(bin, args, timeout).await {
+        Ok(out) => Ok(out),
+        Err(first) => {
+            if models_cache::is_auth_error(&first.to_string()) {
+                return Err(first);
+            }
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            run_capture_checked(bin, args, timeout).await
+        }
+    }
 }
 
 /// Read one newline-terminated frame, bounded by `max`. Oversized frames are
@@ -1234,5 +1289,20 @@ mod tests {
         assert_eq!(split_content(&json!("a.txt\n"), 1024).0, "a.txt\n");
         assert_eq!(split_content(&json!({"exit": 0}), 1024).0, r#"{"exit":0}"#);
         assert_eq!(split_content(&Value::Null, 1024), (String::new(), vec![]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_capture_checked_surfaces_stderr_and_timeouts() {
+        let err = run_capture_checked(Path::new("/bin/sh"), &["-c", "echo 'boom auth' >&2; exit 1"], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("exited with") && msg.contains("boom auth"), "unexpected err: {msg}");
+
+        let timed = run_capture_checked(Path::new("/bin/sh"), &["-c", "sleep 2"], Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        assert!(timed.to_string().contains("timed out"), "unexpected timeout err: {timed}");
     }
 }

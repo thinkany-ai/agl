@@ -84,6 +84,9 @@ enum Cmd {
         agent: String,
         #[arg(long)]
         json: bool,
+        /// Bypass the local models cache and query the agent now
+        #[arg(long)]
+        refresh: bool,
     },
     /// Interactive chat with an agent
     Chat {
@@ -336,8 +339,8 @@ async fn real_main() -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Models { agent, json } => {
-            let r = agents::list_models(&cfg, &agent).await?;
+        Cmd::Models { agent, json, refresh } => {
+            let r = agents::list_models_with_options(&cfg, &agent, refresh).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&r)?);
                 return Ok(());

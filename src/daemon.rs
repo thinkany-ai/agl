@@ -587,7 +587,9 @@ pub async fn dispatch(d: &Arc<Daemon>, method: &str, params: Value, origin: &Ori
         "ping" => json!({"pong": true, "version": VERSION, "protocol": PROTOCOL, "started_at": started_at()}),
         "machine.info" => serde_json::to_value(machine_info(&mgr.cfg(), origin).await)?,
         "agents.list" => serde_json::to_value(agents::detect(&mgr.cfg(), params["check_updates"].as_bool().unwrap_or(false)).await)?,
-        "agents.models" => agents::list_models(&mgr.cfg(), str_param(&params, "agent")?).await?,
+        "agents.models" => {
+            agents::list_models_with_options(&mgr.cfg(), str_param(&params, "agent")?, params["force"].as_bool().unwrap_or(false)).await?
+        }
         "daemon.status" => {
             let cfg = mgr.cfg();
             let statuses = d.hub_status.lock().unwrap().clone();
