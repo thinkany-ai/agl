@@ -68,21 +68,26 @@ Delivery:
   message it is. Responses to the machine are not limited.
 - **Messages, machine → hub.** Batches of up to 500 messages or `max_body`
   (256 KiB when unset); unsent frames and responses survive reconnects and are
-  drained only after `/machine/send` returns 2xx (a multi-frame batch rejected
-  with a permanent 4xx is split and retried frame-by-frame so one poison event
-  cannot drop sibling responses). Drop a `response` whose `id` you no longer
-  wait for, and an `event` whose `seq` is not above the last one you have for
-  its `session_id`.
+  drained only after `/machine/send` returns 2xx. A multi-frame batch rejected
+  with a permanent 4xx is split and sent frame-by-frame; a `413` halves the
+  effective body limit (down to 1 KiB) and re-slices the message in place; a
+  single frame still rejected with a permanent 4xx is handled without tearing
+  down the link (rejected events are dropped, and rejected responses are
+  replaced in cache and on the wire with a compact error response). Drop a
+  `response` whose `id` you no longer wait for, and an `event` whose `seq` is
+  not above the last one you have for its `session_id`.
 - **Presence.** A machine is online from its `hello` while it keeps polling.
   It polls again as soon as a poll returns, so mark it offline when no poll
   has been open for about 60 s.
 - **Errors.** 401 on any call means the token is revoked: the machine
-  stops retrying and reports `unauthorized … run agl connect again`. A 403
-  is retried like any other error (WAFs and proxies send it too); on `pair`,
-  401 and 403 both refuse the code for good. 409 on
-  `poll` means you have no `hello` for it (for instance after a restart): the
-  machine reconnects and sends `hello` again. Anything else is retried with
-  backoff up to 30 s, starting over at 1 s once a link that was up drops.
+  stops retrying and reports `unauthorized … run agl connect again`; on `pair`,
+  401 and 403 both refuse the code for good. 409 on `poll` or `send` means you
+  have no `hello` for it (for instance after a restart): the machine
+  immediately reconnects and sends `hello` again. Other permanent 4xx responses
+  on `send` (400, 403, 413, 422, …) keep the link open and degrade only the
+  offending frame as above. Network errors, 5xx, 408 and 429 retry in place and
+  then reconnect with backoff up to 30 s, starting over at 1 s once a link that
+  was up drops.
 
 The state this needs (the request queue with cursors, the last `seq` per
 session, the last poll time) fits in a database or Redis, so any instance
