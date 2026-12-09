@@ -551,7 +551,9 @@ fn http_message(hub: &Arc<Hub>, machine_id: &str, msg: WireMsg) {
             if count == 0 || count > 100_000 || index >= count {
                 return;
             }
-            let whole = {
+            let whole = if count == 1 {
+                bytes
+            } else {
                 let mut parts = hub.parts.lock().unwrap();
                 let key = (machine_id.to_string(), id);
                 let slots = parts.entry(key.clone()).or_insert_with(|| vec![None; count as usize]);
