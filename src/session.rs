@@ -383,6 +383,18 @@ impl Manager {
         self.sessions.lock().unwrap().get(id).map(|h| h.shared.meta.lock().unwrap().origin.clone())
     }
 
+    /// The isolated `agent_home` already recorded on any existing session for
+    /// the same `(agent, native_id)`, so resuming across a hub URL move keeps
+    /// the conversation in the home where it was created.
+    fn agent_home_for_native(&self, agent: &str, native_id: &str) -> Option<PathBuf> {
+        self.sessions.lock().unwrap().values().find_map(|h| {
+            let m = h.shared.meta.lock().unwrap();
+            (m.agent == agent && m.native_id.as_deref() == Some(native_id))
+                .then(|| m.agent_home.clone())
+                .flatten()
+        })
+    }
+
     /// Resolve a session by id, name or unique id prefix (≥4 chars).
     pub fn resolve(&self, key: &str) -> Option<String> {
         let sessions = self.sessions.lock().unwrap();
@@ -467,9 +479,16 @@ impl Manager {
             bail!("cwd `{}` is not a directory", cwd.display());
         }
         // A hub's new conversation may get a data home of its own; one that
-        // resumes a conversation stays where that conversation is.
+        // resumes a conversation uses the isolated home when that conversation
+        // lives there (e.g. after a hub URL change or TTL expiry), and
+        // otherwise stays in the person's own home.
         let agent_home = match &origin {
-            Origin::Hub { url, .. } if p.resume.is_none() && cfg.isolated_agents_on(url) => agents::isolation::home_for(&def),
+            Origin::Hub { url, .. } if cfg.isolated_agents_on(url) => match p.resume.as_deref() {
+                None => agents::isolation::home_for(&def),
+                Some(native_id) => self
+                    .agent_home_for_native(&p.agent, native_id)
+                    .or_else(|| agents::isolation::home_for_resume(&def, native_id)),
+            },
             _ => None,
         };
         let now = now_ms();
@@ -1380,11 +1399,17 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                     }
                     Err(e) => {
                         permit = None;
+                        let (sid, agent) = {
+                            let m = shared.meta.lock().unwrap();
+                            (m.id.clone(), m.agent.clone())
+                        };
+                        eprintln!("session {sid} ({agent}) start failed: {e:#}");
                         if let Some((turn_id, _)) = queue.pop_front() {
                             emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(format!("{e:#}")), usage: None, timing: None, text: None });
                         } else {
                             emit!(AgentEvent::Error { message: format!("warm-up failed: {e:#}") });
                         }
+                        save_history(&shared);
                         mgr.set_status(&shared, "suspended");
                     }
                 }
@@ -1541,5 +1566,25 @@ mod tests {
             })
             .collect();
         assert_eq!(kept, vec![vec![false, false], vec![true], vec![true, true]]);
+    }
+
+    #[test]
+    fn resume_reuses_isolated_home_from_existing_native_session() {
+        let mgr = Manager::new(Config::default());
+        let mut old = meta("https://old.example/w/1", "suspended");
+        old.id = "old1".into();
+        old.agent = "codex".into();
+        old.native_id = Some("01a24e8b-860a-7e40-a34b-dfb90231690b".into());
+        old.agent_home = Some(PathBuf::from("/tmp/sumus-host/agents/codex"));
+        let shared = Arc::new(Shared { meta: Mutex::new(old), history: Mutex::default(), seq: AtomicU64::new(0) });
+        let (tx, _rx) = mpsc::unbounded_channel();
+        mgr.sessions.lock().unwrap().insert("old1".into(), Handle { shared, tx });
+
+        assert_eq!(
+            mgr.agent_home_for_native("codex", "01a24e8b-860a-7e40-a34b-dfb90231690b"),
+            Some(PathBuf::from("/tmp/sumus-host/agents/codex"))
+        );
+        assert_eq!(mgr.agent_home_for_native("claude", "01a24e8b-860a-7e40-a34b-dfb90231690b"), None);
+        assert_eq!(mgr.agent_home_for_native("codex", "unknown"), None);
     }
 }
