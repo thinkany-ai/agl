@@ -208,6 +208,27 @@ async fn dispatcher() {
     .unwrap_err();
     assert!(sub_err.contains("invalid mkdir_subdirs"), "{sub_err}");
 
+    // An empty effective prompt on a fresh session (`reused_prefix` set, `text`
+    // blank) fails before `mkdir` or `session.create` runs.
+    let fresh_empty = call(
+        &d,
+        "session.turn",
+        json!({
+            "agent": "echopi",
+            "cwd": ws_root,
+            "mkdir": true,
+            "mkdir_subdirs": [".home"],
+            "name": "fast-turn",
+            "text": "   ",
+            "reused_prefix": "<upd>",
+        }),
+        &hub(),
+    )
+    .await
+    .unwrap_err();
+    assert!(fresh_empty.contains("empty prompt"), "{fresh_empty}");
+    assert!(!ws_root.exists(), "mkdir must not run when the effective prompt is empty");
+
     // Fresh turn (`turns == 0`) creates `cwd/.home` and prepends `fresh_prefix`.
     let turn1 = call(
         &d,
@@ -241,6 +262,30 @@ async fn dispatcher() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
+
+    // An empty effective prompt on a reused session (`fresh_prefix` set, `text`
+    // blank) fails before `mkdir` or `session.configure` mutates the session.
+    let reused_empty = call(
+        &d,
+        "session.turn",
+        json!({
+            "agent": "echopi",
+            "cwd": ws_root,
+            "mkdir": true,
+            "mkdir_subdirs": [".should-not-exist"],
+            "name": "fast-turn",
+            "model": "m-mutated",
+            "text": "   ",
+            "fresh_prefix": "<ctx>",
+        }),
+        &hub(),
+    )
+    .await
+    .unwrap_err();
+    assert!(reused_empty.contains("empty prompt"), "{reused_empty}");
+    assert!(!ws_root.join(".should-not-exist").exists());
+    let unchanged = call(&d, "session.get", json!({"session_id": &sid}), &hub()).await.unwrap();
+    assert_eq!(unchanged["model"], "m1");
 
     // Reused turn (`turns > 0`) reconfigures model in place, skips `fresh_prefix`, and applies `reused_prefix`.
     let turn2 = call(

@@ -349,6 +349,24 @@ impl PreparedPrompt {
     }
 }
 
+fn choose_turn_prompt(
+    turns: u64,
+    text: &str,
+    fresh_prefix: Option<&str>,
+    reused_prefix: Option<&str>,
+) -> String {
+    match turns == 0 {
+        true => match fresh_prefix {
+            Some(prefix) => format!("{prefix}{text}"),
+            None => text.to_string(),
+        },
+        false => match reused_prefix {
+            Some(prefix) => format!("{prefix}{text}"),
+            None => text.to_string(),
+        },
+    }
+}
+
 impl Manager {
     pub fn new(cfg: Config) -> Arc<Manager> {
         shellenv::set_extra_paths(&cfg.extra_paths);
@@ -626,23 +644,42 @@ impl Manager {
         Ok(res)
     }
 
-    /// Single-roundtrip turn setup: optionally ensure `cwd` (and relative
-    /// single-segment `mkdir_subdirs`), create or reuse the session, apply
-    /// model/effort updates when reusing an existing session, and prepare the
-    /// prompt (`fresh_text` when `turns == 0`, else `text`).
+    /// Single-roundtrip turn setup: compute and validate the effective prompt
+    /// before executing any side effects, optionally ensure `cwd` (and relative
+    /// single-segment `mkdir_subdirs`), create or reuse the session, and apply
+    /// model/effort updates when reusing an existing session.
     pub fn prepare_turn(self: &Arc<Self>, p: TurnParams) -> Result<(SessionMeta, PreparedPrompt)> {
         let mode = p.mode.as_deref().unwrap_or("queue");
         if !["queue", "steer", "interrupt"].contains(&mode) {
             bail!("mode must be queue, steer or interrupt");
         }
-        if p.text.trim().is_empty()
-            && p.fresh_prefix.as_deref().is_none_or(|t| t.trim().is_empty())
-            && p.reused_prefix.as_deref().is_none_or(|t| t.trim().is_empty())
-        {
+        let origin = p.create.origin.clone().unwrap_or(Origin::Local);
+        let existing_turns = match p.create.name.as_deref().and_then(|n| self.resolve(n)) {
+            Some(id) => {
+                let (_, shared, _) = self.handle(&id)?;
+                let meta = shared.meta.lock().unwrap();
+                if !origin.can_see(&meta) {
+                    let name = p.create.name.as_deref().unwrap_or_default();
+                    bail!("session name `{name}` is in use");
+                }
+                if meta.agent != p.create.agent {
+                    let name = p.create.name.as_deref().unwrap_or_default();
+                    bail!("session `{name}` exists with agent `{}`", meta.agent);
+                }
+                Some(meta.turns)
+            }
+            None => None,
+        };
+        let preview = choose_turn_prompt(
+            existing_turns.unwrap_or(0),
+            &p.text,
+            p.fresh_prefix.as_deref(),
+            p.reused_prefix.as_deref(),
+        );
+        if preview.trim().is_empty() {
             bail!("empty prompt");
         }
         if p.mkdir {
-            let origin = p.create.origin.clone().unwrap_or(Origin::Local);
             crate::machine::allowed(&self.cfg(), &origin, "fs.write")?;
             let cwd = match &p.create.cwd {
                 Some(c) => expand_home(c.clone()),
@@ -688,16 +725,12 @@ impl Manager {
             )?;
         }
 
-        let chosen = match meta.turns == 0 {
-            true => match p.fresh_prefix {
-                Some(prefix) => format!("{prefix}{}", p.text),
-                None => p.text,
-            },
-            false => match p.reused_prefix {
-                Some(prefix) => format!("{prefix}{}", p.text),
-                None => p.text,
-            },
-        };
+        let chosen = choose_turn_prompt(
+            meta.turns,
+            &p.text,
+            p.fresh_prefix.as_deref(),
+            p.reused_prefix.as_deref(),
+        );
         let prepared = self.prepare_prompt(&meta.id, chosen, Some(mode), p.turn_id)?;
         Ok((meta, prepared))
     }
