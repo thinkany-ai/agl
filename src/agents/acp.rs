@@ -228,30 +228,20 @@ impl AcpDriver {
         }
         let mut model = current_model(&opened);
         if let Some(m) = &spec.model {
+            let already_set = model.as_deref() == Some(m.as_str());
             model = Some(m.clone());
-            let config_id = opened["configOptions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|o| o["category"] == "model")
-                .and_then(|o| o["id"].as_str().map(String::from));
-            // A resume reply may omit configOptions: try the standard config
-            // option first, then the older set_model.
-            let cid = config_id.unwrap_or_else(|| "model".into());
-            let mut res = self.peer.request("session/set_config_option", json!({"sessionId": self.session_id, "configId": cid, "value": m}), ACK).await;
-            if res.is_err() && (opened["models"].is_object() || spec.resume.is_some()) {
-                res = self.peer.request("session/set_model", json!({"sessionId": self.session_id, "modelId": m}), ACK).await;
-            }
-            if let Err(e) = res {
-                bail!("{} rejected model `{m}`: {e:#}", self.name);
+            if !already_set {
+                set_acp_model(&self.peer, &self.name, &self.session_id, &opened, spec.resume.is_some(), m).await?;
             }
         }
         // Effort -> the agent's thinking-level option, where it has one.
         if let Some(e) = &spec.effort {
-            if let Some(level) = thought_level(&opened, e) {
-                let params = json!({"sessionId": self.session_id, "configId": level.0, "value": level.1});
-                if let Err(err) = self.peer.request("session/set_config_option", params, ACK).await {
-                    bail!("{} rejected effort `{e}`: {err:#}", self.name);
+            if let Some((config_id, value, already_set)) = thought_level(&opened, e) {
+                if !already_set {
+                    let params = json!({"sessionId": self.session_id, "configId": config_id, "value": value});
+                    if let Err(err) = self.peer.request("session/set_config_option", params, ACK).await {
+                        bail!("{} rejected effort `{e}`: {err:#}", self.name);
+                    }
                 }
             }
         }
@@ -315,6 +305,60 @@ impl AcpDriver {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ModelSetter {
+    ConfigOption(String),
+    SetModel,
+}
+
+fn preferred_model_setter(opened: &Value) -> ModelSetter {
+    if let Some(cid) = config_option(opened, "model").and_then(|o| o["id"].as_str()) {
+        return ModelSetter::ConfigOption(cid.to_string());
+    }
+    if opened["models"].is_object() && opened.get("configOptions").is_none() {
+        return ModelSetter::SetModel;
+    }
+    ModelSetter::ConfigOption("model".into())
+}
+
+async fn set_acp_model(
+    peer: &Peer,
+    agent_name: &str,
+    session_id: &str,
+    opened: &Value,
+    is_resume: bool,
+    model: &str,
+) -> Result<()> {
+    let first = preferred_model_setter(opened);
+    let can_try_both = opened["models"].is_object() || is_resume;
+    let call = |setter: &ModelSetter| match setter {
+        ModelSetter::ConfigOption(cid) => peer.request(
+            "session/set_config_option",
+            json!({"sessionId": session_id, "configId": cid, "value": model}),
+            ACK,
+        ),
+        ModelSetter::SetModel => peer.request(
+            "session/set_model",
+            json!({"sessionId": session_id, "modelId": model}),
+            ACK,
+        ),
+    };
+    match call(&first).await {
+        Ok(_) => Ok(()),
+        Err(first_err) if can_try_both => {
+            let fallback = match &first {
+                ModelSetter::ConfigOption(_) => ModelSetter::SetModel,
+                ModelSetter::SetModel => ModelSetter::ConfigOption("model".into()),
+            };
+            match call(&fallback).await {
+                Ok(_) => Ok(()),
+                Err(second_err) => bail!("{agent_name} rejected model `{model}`: {second_err:#} (after {first_err:#})"),
+            }
+        }
+        Err(e) => bail!("{agent_name} rejected model `{model}`: {e:#}"),
+    }
+}
+
 fn current_model(opened: &Value) -> Option<String> {
     opened["configOptions"]
         .as_array()
@@ -343,15 +387,16 @@ fn option_values(opt: &Value) -> Vec<(&Value, &Value)> {
     out
 }
 
-/// The `(configId, value)` that sets `effort` through the agent's
+/// The `(configId, value, already_set)` that sets `effort` through the agent's
 /// `thought_level` option: the same value, or for `max` (which agl's other
 /// agents take) the highest one. None when the agent has no such option or
 /// value.
-fn thought_level(opened: &Value, effort: &str) -> Option<(String, String)> {
+fn thought_level(opened: &Value, effort: &str) -> Option<(String, String, bool)> {
     let opt = config_option(opened, "thought_level")?;
     let values: Vec<&str> = option_values(opt).into_iter().filter_map(|(v, _)| v.as_str()).collect();
     let value = values.iter().find(|v| **v == effort).or(if effort == "max" { values.last() } else { None })?;
-    Some((opt["id"].as_str()?.to_string(), value.to_string()))
+    let already_set = opt["currentValue"].as_str() == Some(*value);
+    Some((opt["id"].as_str()?.to_string(), value.to_string(), already_set))
 }
 
 /// Models offered by the agent, from a session's open reply, with the
@@ -570,10 +615,17 @@ mod tests {
         let models = models_of(&opened);
         assert_eq!(models.len(), 2);
         assert_eq!(models[1]["efforts"], json!(["low", "medium", "high", "xhigh"]));
-        assert_eq!(thought_level(&opened, "medium"), Some(("thought_level".into(), "medium".into())));
-        assert_eq!(thought_level(&opened, "max"), Some(("thought_level".into(), "xhigh".into())));
+        assert_eq!(thought_level(&opened, "medium"), Some(("thought_level".into(), "medium".into(), false)));
+        assert_eq!(thought_level(&opened, "high"), Some(("thought_level".into(), "high".into(), true)));
+        assert_eq!(thought_level(&opened, "max"), Some(("thought_level".into(), "xhigh".into(), false)));
         assert_eq!(thought_level(&opened, "minimal"), None);
         assert_eq!(thought_level(&json!({}), "high"), None);
+        assert_eq!(preferred_model_setter(&opened), ModelSetter::ConfigOption("model".into()));
+        assert_eq!(
+            preferred_model_setter(&json!({"models": {"currentModelId": "m1"}})),
+            ModelSetter::SetModel,
+        );
+        assert_eq!(preferred_model_setter(&json!({})), ModelSetter::ConfigOption("model".into()));
         // Its modes: default, accept-edits, auto, plan.
         let ids = ["default", "accept-edits", "auto", "plan"];
         let pick = |a: &str| modes_for(a).iter().find(|m| ids.contains(m)).copied();

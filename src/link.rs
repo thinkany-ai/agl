@@ -17,7 +17,7 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::config::{self, Config, HubLink};
-use crate::daemon::{dispatch, machine_info, Daemon};
+use crate::daemon::{dispatch_with_after, machine_info, Daemon};
 use crate::protocol::WireMsg;
 use crate::session::Origin;
 
@@ -347,8 +347,11 @@ async fn connect_once(d: &Arc<Daemon>, link: &HubLink, kind: &str, secret: &str)
                         if let Ok(WireMsg::Request { id, method, params }) = serde_json::from_str::<WireMsg>(&text) {
                             let (d, out_tx, origin) = (d.clone(), out_tx.clone(), origin.clone());
                             tokio::spawn(async move {
-                                let res = dispatch(&d, &method, params, &origin).await;
+                                let (res, after) = dispatch_with_after(&d, &method, params, &origin).await;
                                 let _ = out_tx.send(WireMsg::reply(id, res).to_json());
+                                if let Some(after) = after {
+                                    after();
+                                }
                             });
                         }
                     }

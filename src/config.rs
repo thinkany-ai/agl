@@ -175,7 +175,7 @@ impl Default for Config {
             hub_token: None,
             hub_pair_code: None,
             machine_name: None,
-            idle_timeout_secs: 10 * 60,
+            idle_timeout_secs: 60 * 60,
             session_ttl_secs: 7 * 24 * 3600,
             max_live: 8,
             default_access: "full".into(),

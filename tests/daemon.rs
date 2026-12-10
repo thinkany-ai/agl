@@ -165,5 +165,162 @@ async fn dispatcher() {
     assert!(err.contains("cannot create a `local` session"), "{err}");
     assert_eq!(call(&d, "session.list", json!({}), &local).await.unwrap().as_array().unwrap().len(), 2);
 
+    // --- session.turn: single-roundtrip mkdir + create/configure + prompt ---
+    write_script(&bin_dir.join("agl-echo-pi"), "#!/bin/sh\ncat >/dev/null\n");
+    config["custom_agents"] = json!([
+        {"id": "late", "command": "agl-late-agent", "protocol": "acp"},
+        {"id": "echopi", "command": "agl-echo-pi", "protocol": "pi"}
+    ]);
+    config["hubs"] = json!([{"url": "https://hub.example", "token": "t", "access": "full", "instructions": true}]);
+    std::fs::write(home.join("config.json"), config.to_string()).unwrap();
+    call(&d, "env.reload", json!({}), &local).await.unwrap();
+
+    let ws_root = std::env::temp_dir().join(format!("agl-turn-ws-{}", uuid::Uuid::new_v4().simple()));
+    // Hub path boundary & subdir traversal guards apply to `mkdir`.
+    let escape_err = call(
+        &d,
+        "session.turn",
+        json!({
+            "agent": "echopi",
+            "cwd": home.join("inside-agl-home"),
+            "mkdir": true,
+            "text": "hi",
+        }),
+        &hub(),
+    )
+    .await
+    .unwrap_err();
+    assert!(escape_err.contains("not shared with hubs"), "{escape_err}");
+
+    let sub_err = call(
+        &d,
+        "session.turn",
+        json!({
+            "agent": "echopi",
+            "cwd": ws_root,
+            "mkdir": true,
+            "mkdir_subdirs": ["../escape"],
+            "text": "hi",
+        }),
+        &hub(),
+    )
+    .await
+    .unwrap_err();
+    assert!(sub_err.contains("invalid mkdir_subdirs"), "{sub_err}");
+
+    // An empty effective prompt on a fresh session (`reused_prefix` set, `text`
+    // blank) fails before `mkdir` or `session.create` runs.
+    let fresh_empty = call(
+        &d,
+        "session.turn",
+        json!({
+            "agent": "echopi",
+            "cwd": ws_root,
+            "mkdir": true,
+            "mkdir_subdirs": [".home"],
+            "name": "fast-turn",
+            "text": "   ",
+            "reused_prefix": "<upd>",
+        }),
+        &hub(),
+    )
+    .await
+    .unwrap_err();
+    assert!(fresh_empty.contains("empty prompt"), "{fresh_empty}");
+    assert!(!ws_root.exists(), "mkdir must not run when the effective prompt is empty");
+
+    // Fresh turn (`turns == 0`) creates `cwd/.home` and prepends `fresh_prefix`.
+    let turn1 = call(
+        &d,
+        "session.turn",
+        json!({
+            "agent": "echopi",
+            "cwd": ws_root,
+            "mkdir": true,
+            "mkdir_subdirs": [".home"],
+            "name": "fast-turn",
+            "model": "m1",
+            "text": "first prompt",
+            "fresh_prefix": "<ctx>",
+            "turn_id": "t-1",
+        }),
+        &hub(),
+    )
+    .await
+    .unwrap();
+    assert!(ws_root.join(".home").is_dir());
+    assert_eq!(turn1["turn_id"], "t-1");
+    assert_eq!(turn1["session"]["turns"], 0);
+    assert_eq!(turn1["session"]["model"], "m1");
+    let sid = turn1["session_id"].as_str().unwrap().to_string();
+
+    // Wait briefly for the echo oneshot turn to complete so `turns` increments to 1.
+    for _ in 0..40 {
+        let cur = call(&d, "session.get", json!({"session_id": &sid}), &hub()).await.unwrap();
+        if cur["turns"].as_u64() == Some(1) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // An empty effective prompt on a reused session (`fresh_prefix` set, `text`
+    // blank) fails before `mkdir` or `session.configure` mutates the session.
+    let reused_empty = call(
+        &d,
+        "session.turn",
+        json!({
+            "agent": "echopi",
+            "cwd": ws_root,
+            "mkdir": true,
+            "mkdir_subdirs": [".should-not-exist"],
+            "name": "fast-turn",
+            "model": "m-mutated",
+            "text": "   ",
+            "fresh_prefix": "<ctx>",
+        }),
+        &hub(),
+    )
+    .await
+    .unwrap_err();
+    assert!(reused_empty.contains("empty prompt"), "{reused_empty}");
+    assert!(!ws_root.join(".should-not-exist").exists());
+    let unchanged = call(&d, "session.get", json!({"session_id": &sid}), &hub()).await.unwrap();
+    assert_eq!(unchanged["model"], "m1");
+
+    // Reused turn (`turns > 0`) reconfigures model in place, skips `fresh_prefix`, and applies `reused_prefix`.
+    let turn2 = call(
+        &d,
+        "session.turn",
+        json!({
+            "agent": "echopi",
+            "cwd": ws_root,
+            "mkdir": true,
+            "mkdir_subdirs": [".home"],
+            "name": "fast-turn",
+            "model": "m2",
+            "text": "second plain prompt",
+            "fresh_prefix": "<unused>",
+            "reused_prefix": "<upd>",
+            "turn_id": "t-2",
+        }),
+        &hub(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(turn2["session_id"], sid);
+    assert_eq!(turn2["session"]["turns"], 1);
+    assert_eq!(turn2["session"]["model"], "m2");
+
+    let hist = call(&d, "session.history", json!({"session_id": &sid}), &hub()).await.unwrap();
+    let user_texts: Vec<&str> = hist
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"]["kind"] == "user_message")
+        .filter_map(|e| e["event"]["text"].as_str())
+        .collect();
+    assert_eq!(user_texts, vec!["<ctx>first prompt", "<upd>second plain prompt"]);
+
+    let _ = std::fs::remove_dir_all(&ws_root);
     d.mgr.shutdown_all().await;
 }

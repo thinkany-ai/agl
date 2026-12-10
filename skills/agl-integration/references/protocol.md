@@ -153,6 +153,7 @@ vanish for its own creator; `"shared"` (the default) is accepted.
 | | | `extra_args`, `instructions`, `ephemeral` (0.3.12): [launch settings](#launch-settings-local-only), local clients only. |
 | | | `app_name` (0.3.13): the product the session runs for; macOS privacy prompts name it instead of agl. A hub's sessions default to the link's `app_name`. See [App name](#app-name-macos-privacy-prompts). |
 | | | Settings apply when the session is created; reusing a session by `name` keeps its own. |
+| `session.turn` | `{...session.create, mkdir?, mkdir_subdirs?, text, fresh_prefix?, reused_prefix?, mode?, turn_id?}` | From agl 0.3.31: single-roundtrip turn setup and prompt (`{session, session_id, turn_id}`, where `session` is the `SessionMeta` before enqueuing the turn). When `mkdir` is `true`, creates `cwd` and any single-segment relative `mkdir_subdirs` (requires `fs.write` access and respects the hub path boundary). Creates or reuses the session, applies `model` / `effort` changes in place when reusing, prepends `fresh_prefix` (`turns == 0`) or `reused_prefix` (`turns > 0`) to `text`, and queues the reply ahead of the turn's events. |
 | `session.prompt` | `{session_id, text, mode?, turn_id?}` | `{session_id, turn_id}`, returned as soon as the prompt is accepted. `mode`: |
 | | | `queue` (default): run after the current turn. |
 | | | `steer`: inject into the running turn (claude, codex); otherwise falls back to queue. |
@@ -490,7 +491,7 @@ Custom agents carry no `install` or update fields. Detection only reads; nothing
 ```json
 {
   "port": 7799, "default_access": "full", "max_live": 8,
-  "idle_timeout_secs": 600, "session_ttl_secs": 604800,
+  "idle_timeout_secs": 3600, "session_ttl_secs": 604800,
   "approval_timeout_secs": 600, "stall_timeout_secs": 120, "turn_timeout_secs": 0,
   "tool_output_limit": 16384, "history_limit": 2000, "history_image_limit": 16,
   "custom_agents": [{"id": "goose", "command": "goose", "args": ["acp"], "protocol": "acp", "icon": "<svg …>…</svg>"}],

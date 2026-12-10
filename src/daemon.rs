@@ -26,7 +26,7 @@ use tokio::sync::{broadcast, mpsc, Notify};
 use crate::agents;
 use crate::config::{self, Config};
 use crate::protocol::{MachineInfo, WireMsg, PROTOCOL, VERSION};
-use crate::session::{ConfigureParams, CreateParams, Manager, Origin, SessionMeta, LOCAL_ONLY_CREATE_FIELDS};
+use crate::session::{ConfigureParams, CreateParams, Manager, Origin, SessionMeta, TurnParams, LOCAL_ONLY_CREATE_FIELDS};
 
 pub struct Daemon {
     pub mgr: Arc<Manager>,
@@ -508,10 +508,20 @@ async fn local_conn(d: Arc<Daemon>, socket: WebSocket) {
                         subs.lock().unwrap().ids.insert(sid);
                     }
                 }
-                let (d, out_tx) = (d.clone(), out_tx.clone());
+                let (d, out_tx, subs) = (d.clone(), out_tx.clone(), subs.clone());
                 tokio::spawn(async move {
-                    let res = dispatch(&d, &method, params, &Origin::Local).await;
+                    let (res, after) = dispatch_with_after(&d, &method, params, &Origin::Local).await;
+                    if method == "session.turn" {
+                        if let Ok(v) = &res {
+                            if let Some(sid) = v["session_id"].as_str() {
+                                subs.lock().unwrap().ids.insert(sid.to_string());
+                            }
+                        }
+                    }
                     let _ = out_tx.send(WireMsg::reply(id, res).to_json());
+                    if let Some(after) = after {
+                        after();
+                    }
                 });
             }
         }
@@ -575,9 +585,71 @@ fn str_param<'a>(params: &'a Value, key: &str) -> Result<&'a str> {
     params[key].as_str().ok_or_else(|| anyhow!("missing parameter `{key}`"))
 }
 
+fn check_hub_create_fields(mgr: &Manager, raw: &Value, origin: &Origin, local: bool) -> Result<()> {
+    if !local {
+        // Defaults (null, false, [], "") are what a generic client
+        // sends for "not set": only a value that would change the
+        // launch is refused.
+        // A hub the person allows may set `instructions`.
+        let allowed = |k: &str| k == "instructions" && origin.may_set_instructions(&mgr.cfg());
+        if let Some(k) = LOCAL_ONLY_CREATE_FIELDS
+            .iter()
+            .find(|k| launch_setting_in_effect(&raw[**k]) && !allowed(k))
+        {
+            return Err(anyhow!(
+                "`{k}` is accepted from local connections only (`extra_args`, `instructions`, `ephemeral`)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn fill_create_defaults(mgr: &Manager, mut p: CreateParams, origin: &Origin) -> CreateParams {
+    if p.access.is_none() {
+        if let Origin::Hub { url, .. } = origin {
+            // Remote sessions ask before acting unless the link says otherwise.
+            p.access = Some(mgr.cfg().hub(url).map(|h| h.access.clone()).unwrap_or_else(|| "ask".into()));
+        }
+    }
+    if p.app_name.is_none() {
+        if let Origin::Hub { url, .. } = origin {
+            p.app_name = mgr.cfg().hub(url).and_then(|h| h.app_name.clone());
+        }
+    }
+    p.origin = Some(origin.clone());
+    p
+}
+
 /// One request, from a local client or from a linked hub. A hub only ever
 /// sees the sessions its `origin` may see.
 pub async fn dispatch(d: &Arc<Daemon>, method: &str, params: Value, origin: &Origin) -> Result<Value> {
+    let (res, after) = dispatch_with_after(d, method, params, origin).await;
+    if let Some(after) = after {
+        after();
+    }
+    res
+}
+
+/// Like [`dispatch`], returning an optional post-reply action so transports can
+/// queue the `WireMsg::Response` ahead of any `AgentEvent` the request emits.
+pub async fn dispatch_with_after(
+    d: &Arc<Daemon>,
+    method: &str,
+    params: Value,
+    origin: &Origin,
+) -> (Result<Value>, Option<Box<dyn FnOnce() + Send>>) {
+    let mut after: Option<Box<dyn FnOnce() + Send>> = None;
+    let res = dispatch_inner(d, method, params, origin, &mut after).await;
+    (res, after)
+}
+
+async fn dispatch_inner(
+    d: &Arc<Daemon>,
+    method: &str,
+    params: Value,
+    origin: &Origin,
+    after: &mut Option<Box<dyn FnOnce() + Send>>,
+) -> Result<Value> {
     let mgr = &d.mgr;
     let local = *origin == Origin::Local;
     // The session a request names, checked against the caller's visibility.
@@ -672,30 +744,24 @@ pub async fn dispatch(d: &Arc<Daemon>, method: &str, params: Value, origin: &Ori
             json!({"ok": true, "path": crate::shellenv::path_entries()})
         }
         "session.create" => {
-            if !local {
-                // Defaults (null, false, [], "") are what a generic client
-                // sends for "not set": only a value that would change the
-                // launch is refused.
-                // A hub the person allows may set `instructions`.
-                let allowed = |k: &str| k == "instructions" && origin.may_set_instructions(&mgr.cfg());
-                if let Some(k) = LOCAL_ONLY_CREATE_FIELDS.iter().find(|k| launch_setting_in_effect(&params[**k]) && !allowed(k)) {
-                    return Err(anyhow!("`{k}` is accepted from local connections only (`extra_args`, `instructions`, `ephemeral`)"));
-                }
-            }
-            let mut p: CreateParams = serde_json::from_value(params).context("session.create params")?;
-            if p.access.is_none() {
-                if let Origin::Hub { url, .. } = origin {
-                    // Remote sessions ask before acting unless the link says otherwise.
-                    p.access = Some(mgr.cfg().hub(url).map(|h| h.access.clone()).unwrap_or_else(|| "ask".into()));
-                }
-            }
-            if p.app_name.is_none() {
-                if let Origin::Hub { url, .. } = origin {
-                    p.app_name = mgr.cfg().hub(url).and_then(|h| h.app_name.clone());
-                }
-            }
-            p.origin = Some(origin.clone());
+            check_hub_create_fields(mgr, &params, origin, local)?;
+            let p: CreateParams = serde_json::from_value(params).context("session.create params")?;
+            let p = fill_create_defaults(mgr, p, origin);
             serde_json::to_value(for_caller(mgr.create(p)?, origin))?
+        }
+        "session.turn" => {
+            check_hub_create_fields(mgr, &params, origin, local)?;
+            let mut p: TurnParams = serde_json::from_value(params).context("session.turn params")?;
+            p.create = fill_create_defaults(mgr, p.create, origin);
+            let (meta, prepared) = mgr.prepare_turn(p)?;
+            let session_id = prepared.session_id.clone();
+            let turn_id = prepared.turn_id.clone();
+            *after = Some(Box::new(move || prepared.start()));
+            json!({
+                "session": for_caller(meta, origin),
+                "session_id": session_id,
+                "turn_id": turn_id,
+            })
         }
         "session.prompt" => {
             let text = str_param(&params, "text")?.to_string();

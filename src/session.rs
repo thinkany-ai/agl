@@ -294,6 +294,79 @@ pub struct ConfigureParams {
     pub name: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct TurnParams {
+    #[serde(flatten)]
+    pub create: CreateParams,
+    /// Create `cwd` (and `mkdir_subdirs` inside it) if missing, subject to the
+    /// link's `fs.write` access and hub path boundary.
+    #[serde(default)]
+    pub mkdir: bool,
+    /// Single-segment relative directory names under `cwd` to create when
+    /// `mkdir` is true (e.g. `[".home"]`).
+    #[serde(default)]
+    pub mkdir_subdirs: Vec<String>,
+    pub text: String,
+    /// Optional prefix prepended to `text` only when the session is newly
+    /// created (`turns == 0`).
+    #[serde(default)]
+    pub fresh_prefix: Option<String>,
+    /// Optional prefix prepended to `text` only when reusing an existing
+    /// session that has already completed at least one turn (`turns > 0`).
+    #[serde(default)]
+    pub reused_prefix: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+pub struct PreparedPrompt {
+    mgr: Arc<Manager>,
+    pub session_id: String,
+    pub turn_id: String,
+    shared: Arc<Shared>,
+    tx: mpsc::UnboundedSender<Cmd>,
+    text: String,
+    mode: String,
+}
+
+impl PreparedPrompt {
+    pub fn start(self) {
+        self.shared.meta.lock().unwrap().last_active_at = now_ms();
+        self.mgr.emit(
+            &self.shared,
+            AgentEvent::UserMessage {
+                turn_id: self.turn_id.clone(),
+                text: self.text.clone(),
+            },
+        );
+        let _ = self.tx.send(Cmd::Prompt {
+            turn_id: self.turn_id,
+            text: self.text,
+            mode: self.mode,
+        });
+    }
+}
+
+fn choose_turn_prompt(
+    turns: u64,
+    text: &str,
+    fresh_prefix: Option<&str>,
+    reused_prefix: Option<&str>,
+) -> String {
+    match turns == 0 {
+        true => match fresh_prefix {
+            Some(prefix) => format!("{prefix}{text}"),
+            None => text.to_string(),
+        },
+        false => match reused_prefix {
+            Some(prefix) => format!("{prefix}{text}"),
+            None => text.to_string(),
+        },
+    }
+}
+
 impl Manager {
     pub fn new(cfg: Config) -> Arc<Manager> {
         shellenv::set_extra_paths(&cfg.extra_paths);
@@ -534,7 +607,13 @@ impl Manager {
 
     /// mode: queue (default) | steer (into the running turn, else queue) |
     /// interrupt (abort the running turn, then run this).
-    pub fn prompt(&self, key: &str, text: String, mode: Option<&str>, turn_id: Option<String>) -> Result<Value> {
+    pub fn prepare_prompt(
+        self: &Arc<Self>,
+        key: &str,
+        text: String,
+        mode: Option<&str>,
+        turn_id: Option<String>,
+    ) -> Result<PreparedPrompt> {
         if text.trim().is_empty() {
             bail!("empty prompt");
         }
@@ -543,11 +622,117 @@ impl Manager {
             bail!("mode must be queue, steer or interrupt");
         }
         let (id, shared, tx) = self.handle(key)?;
+        if tx.is_closed() {
+            bail!("session is closed");
+        }
         let turn_id = turn_id.filter(|t| !t.is_empty() && t.len() <= 64).unwrap_or_else(short_id);
-        shared.meta.lock().unwrap().last_active_at = now_ms();
-        self.emit(&shared, AgentEvent::UserMessage { turn_id: turn_id.clone(), text: text.clone() });
-        tx.send(Cmd::Prompt { turn_id: turn_id.clone(), text, mode: mode.into() }).map_err(|_| anyhow!("session is closed"))?;
-        Ok(json!({"session_id": id, "turn_id": turn_id}))
+        Ok(PreparedPrompt {
+            mgr: self.clone(),
+            session_id: id,
+            turn_id,
+            shared,
+            tx,
+            text,
+            mode: mode.into(),
+        })
+    }
+
+    pub fn prompt(self: &Arc<Self>, key: &str, text: String, mode: Option<&str>, turn_id: Option<String>) -> Result<Value> {
+        let prepared = self.prepare_prompt(key, text, mode, turn_id)?;
+        let res = json!({"session_id": prepared.session_id.clone(), "turn_id": prepared.turn_id.clone()});
+        prepared.start();
+        Ok(res)
+    }
+
+    /// Single-roundtrip turn setup: compute and validate the effective prompt
+    /// before executing any side effects, optionally ensure `cwd` (and relative
+    /// single-segment `mkdir_subdirs`), create or reuse the session, and apply
+    /// model/effort updates when reusing an existing session.
+    pub fn prepare_turn(self: &Arc<Self>, p: TurnParams) -> Result<(SessionMeta, PreparedPrompt)> {
+        let mode = p.mode.as_deref().unwrap_or("queue");
+        if !["queue", "steer", "interrupt"].contains(&mode) {
+            bail!("mode must be queue, steer or interrupt");
+        }
+        let origin = p.create.origin.clone().unwrap_or(Origin::Local);
+        let existing_turns = match p.create.name.as_deref().and_then(|n| self.resolve(n)) {
+            Some(id) => {
+                let (_, shared, _) = self.handle(&id)?;
+                let meta = shared.meta.lock().unwrap();
+                if !origin.can_see(&meta) {
+                    let name = p.create.name.as_deref().unwrap_or_default();
+                    bail!("session name `{name}` is in use");
+                }
+                if meta.agent != p.create.agent {
+                    let name = p.create.name.as_deref().unwrap_or_default();
+                    bail!("session `{name}` exists with agent `{}`", meta.agent);
+                }
+                Some(meta.turns)
+            }
+            None => None,
+        };
+        let preview = choose_turn_prompt(
+            existing_turns.unwrap_or(0),
+            &p.text,
+            p.fresh_prefix.as_deref(),
+            p.reused_prefix.as_deref(),
+        );
+        if preview.trim().is_empty() {
+            bail!("empty prompt");
+        }
+        if p.mkdir {
+            crate::machine::allowed(&self.cfg(), &origin, "fs.write")?;
+            let cwd = match &p.create.cwd {
+                Some(c) => expand_home(c.clone()),
+                None => dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
+            };
+            crate::machine::check_hub_path(&origin, &cwd, "session.turn")?;
+            let mut subdirs = Vec::with_capacity(p.mkdir_subdirs.len());
+            for sub in &p.mkdir_subdirs {
+                if sub.is_empty() || sub.contains('\0') || sub.contains('/') || sub.contains('\\') {
+                    bail!("invalid mkdir_subdirs entry `{sub}`");
+                }
+                let mut comps = std::path::Path::new(sub).components();
+                match (comps.next(), comps.next()) {
+                    (Some(std::path::Component::Normal(_)), None) => {}
+                    _ => bail!("invalid mkdir_subdirs entry `{sub}`"),
+                }
+                let target = cwd.join(sub);
+                crate::machine::check_hub_path(&origin, &target, "session.turn")?;
+                subdirs.push(target);
+            }
+            std::fs::create_dir_all(&cwd)
+                .map_err(|e| anyhow!("cannot create the agent workspace: {e}"))?;
+            for sub in subdirs {
+                std::fs::create_dir_all(&sub)
+                    .map_err(|e| anyhow!("cannot create the agent workspace: {e}"))?;
+            }
+        }
+
+        let wanted_model = p.create.model.clone().filter(|s| !s.is_empty());
+        let wanted_effort = p.create.effort.clone().filter(|s| !s.is_empty());
+        let mut meta = self.create(p.create)?;
+        let need_model = wanted_model.as_ref().is_some_and(|m| meta.model.as_ref() != Some(m));
+        let need_effort = wanted_effort.as_ref().is_some_and(|e| meta.effort.as_ref() != Some(e));
+        if need_model || need_effort {
+            meta = self.configure(
+                &meta.id,
+                ConfigureParams {
+                    model: need_model.then(|| wanted_model.unwrap()),
+                    effort: need_effort.then(|| wanted_effort.unwrap()),
+                    access: None,
+                    name: None,
+                },
+            )?;
+        }
+
+        let chosen = choose_turn_prompt(
+            meta.turns,
+            &p.text,
+            p.fresh_prefix.as_deref(),
+            p.reused_prefix.as_deref(),
+        );
+        let prepared = self.prepare_prompt(&meta.id, chosen, Some(mode), p.turn_id)?;
+        Ok((meta, prepared))
     }
 
     pub fn abort(&self, key: &str) -> Result<()> {
