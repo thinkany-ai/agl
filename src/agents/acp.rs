@@ -311,30 +311,14 @@ enum ModelSetter {
     SetModel,
 }
 
-fn preferred_model_setter(agent_name: &str, opened: &Value) -> ModelSetter {
+fn preferred_model_setter(opened: &Value) -> ModelSetter {
     if let Some(cid) = config_option(opened, "model").and_then(|o| o["id"].as_str()) {
         return ModelSetter::ConfigOption(cid.to_string());
-    }
-    if let Some(known) = cached_model_setter(agent_name) {
-        return known;
     }
     if opened["models"].is_object() && opened.get("configOptions").is_none() {
         return ModelSetter::SetModel;
     }
     ModelSetter::ConfigOption("model".into())
-}
-
-fn model_setter_cache() -> &'static Mutex<HashMap<String, ModelSetter>> {
-    static CACHE: std::sync::OnceLock<Mutex<HashMap<String, ModelSetter>>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(Default::default)
-}
-
-fn cached_model_setter(agent_name: &str) -> Option<ModelSetter> {
-    model_setter_cache().lock().unwrap().get(agent_name).cloned()
-}
-
-fn remember_model_setter(agent_name: &str, setter: ModelSetter) {
-    model_setter_cache().lock().unwrap().insert(agent_name.to_string(), setter);
 }
 
 async fn set_acp_model(
@@ -345,9 +329,8 @@ async fn set_acp_model(
     is_resume: bool,
     model: &str,
 ) -> Result<()> {
-    let explicit_cid = config_option(opened, "model").and_then(|o| o["id"].as_str());
-    let first = preferred_model_setter(agent_name, opened);
-    let can_try_both = explicit_cid.is_none() && (opened["models"].is_object() || is_resume);
+    let first = preferred_model_setter(opened);
+    let can_try_both = opened["models"].is_object() || is_resume;
     let call = |setter: &ModelSetter| match setter {
         ModelSetter::ConfigOption(cid) => peer.request(
             "session/set_config_option",
@@ -361,20 +344,14 @@ async fn set_acp_model(
         ),
     };
     match call(&first).await {
-        Ok(_) => {
-            remember_model_setter(agent_name, first);
-            Ok(())
-        }
+        Ok(_) => Ok(()),
         Err(first_err) if can_try_both => {
             let fallback = match &first {
                 ModelSetter::ConfigOption(_) => ModelSetter::SetModel,
                 ModelSetter::SetModel => ModelSetter::ConfigOption("model".into()),
             };
             match call(&fallback).await {
-                Ok(_) => {
-                    remember_model_setter(agent_name, fallback);
-                    Ok(())
-                }
+                Ok(_) => Ok(()),
                 Err(second_err) => bail!("{agent_name} rejected model `{model}`: {second_err:#} (after {first_err:#})"),
             }
         }
@@ -643,13 +620,12 @@ mod tests {
         assert_eq!(thought_level(&opened, "max"), Some(("thought_level".into(), "xhigh".into(), false)));
         assert_eq!(thought_level(&opened, "minimal"), None);
         assert_eq!(thought_level(&json!({}), "high"), None);
-        assert_eq!(preferred_model_setter("antigravity", &opened), ModelSetter::ConfigOption("model".into()));
+        assert_eq!(preferred_model_setter(&opened), ModelSetter::ConfigOption("model".into()));
         assert_eq!(
-            preferred_model_setter("legacy-acp", &json!({"models": {"currentModelId": "m1"}})),
+            preferred_model_setter(&json!({"models": {"currentModelId": "m1"}})),
             ModelSetter::SetModel,
         );
-        remember_model_setter("cached-acp", ModelSetter::SetModel);
-        assert_eq!(preferred_model_setter("cached-acp", &json!({})), ModelSetter::SetModel);
+        assert_eq!(preferred_model_setter(&json!({})), ModelSetter::ConfigOption("model".into()));
         // Its modes: default, accept-edits, auto, plan.
         let ids = ["default", "accept-edits", "auto", "plan"];
         let pick = |a: &str| modes_for(a).iter().find(|m| ids.contains(m)).copied();
