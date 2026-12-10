@@ -112,7 +112,7 @@ The hub serves `agl-<os>-<arch>` binaries and their `.sha256` files from `--dist
 Settings live in `~/.agl/config.json`. All fields are listed in [protocol.md](skills/agl-integration/references/protocol.md#configuration-aglhomeconfigjson).
 
 ```json
-{ "default_access": "full", "max_live": 8, "idle_timeout_secs": 600, "approval_timeout_secs": 600,
+{ "default_access": "full", "max_live": 8, "idle_timeout_secs": 3600, "approval_timeout_secs": 600,
   "extra_paths": ["~/my-tools/bin"],
   "custom_agents": [{ "id": "goose", "command": "goose", "args": ["acp"], "protocol": "acp" }] }
 ```

@@ -28,9 +28,9 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::config::HubLink;
-use crate::daemon::{dispatch, machine_info, Daemon};
+use crate::daemon::{dispatch_with_after, machine_info, Daemon};
 use crate::link::{set_status, store_token};
-use crate::protocol::{EventEnvelope, WireMsg};
+use crate::protocol::{AgentEvent, EventEnvelope, WireMsg};
 use crate::session::Origin;
 
 /// How long the hub may hold a poll open.
@@ -339,6 +339,25 @@ fn encode(msg: &WireMsg, limit: usize) -> Result<Vec<String>> {
         .collect()
 }
 
+fn is_urgent_msg(msg: &WireMsg) -> bool {
+    matches!(
+        msg,
+        WireMsg::Response { .. }
+            | WireMsg::Event(EventEnvelope {
+                event: AgentEvent::TurnEnded { .. }
+                    | AgentEvent::PermissionRequest { .. }
+                    | AgentEvent::QuestionRequest { .. },
+                ..
+            })
+    )
+}
+
+/// Control replies and turn-blocking/terminal events flush without waiting out
+/// `BATCH_WINDOW`, while streaming deltas still coalesce into batches.
+fn should_flush_immediately(pending: &VecDeque<QueuedFrame>) -> bool {
+    pending.iter().any(|f| is_urgent_msg(&f.source))
+}
+
 fn response_id_of(msg: &WireMsg) -> Option<String> {
     match msg {
         WireMsg::Response { id, .. } => Some(id.clone()),
@@ -550,9 +569,13 @@ async fn poll_loop(
             }
             let (d, out, origin, seen) = (d.clone(), out.clone(), origin.clone(), seen.clone());
             tokio::spawn(async move {
-                let reply = WireMsg::reply(id.clone(), dispatch(&d, &method, params, &origin).await);
+                let (res, after) = dispatch_with_after(&d, &method, params, &origin).await;
+                let reply = WireMsg::reply(id.clone(), res);
                 seen.lock().unwrap().finish(&id, &reply);
                 let _ = out.send(reply);
+                if let Some(after) = after {
+                    after();
+                }
             });
         }
         if let Some(c) = r["cursor"].as_u64() {
@@ -591,12 +614,17 @@ async fn send_loop(
             let m = next_out(d, origin, out, &mut bus).await?;
             push_pending(pending, next_group_id, &m, max)?;
         }
-        if !*single_step {
+        if !*single_step && !should_flush_immediately(pending) {
             // A burst of deltas goes out as one request.
             let window = tokio::time::Instant::now() + BATCH_WINDOW;
             while pending.len() < BATCH_MAX && pending.iter().map(|f| f.json.len()).sum::<usize>() < max {
                 match tokio::time::timeout_at(window, next_out(d, origin, out, &mut bus)).await {
-                    Ok(m) => push_pending(pending, next_group_id, &m?, max)?,
+                    Ok(m) => {
+                        push_pending(pending, next_group_id, &m?, max)?;
+                        if should_flush_immediately(pending) {
+                            break;
+                        }
+                    }
                     Err(_) => break,
                 }
             }
@@ -895,5 +923,40 @@ mod tests {
             seen.begin(&format!("x{i}"));
         }
         assert!(seen.begin("1").is_none(), "the oldest ids are forgotten");
+    }
+
+    #[test]
+    fn urgent_frames_flush_immediately_while_deltas_coalesce() {
+        let mut pending = VecDeque::new();
+        let mut next_group = 1;
+        let delta = WireMsg::Event(EventEnvelope {
+            session_id: "s1".into(),
+            seq: 1,
+            ts: 1,
+            event: AgentEvent::TextDelta { text: "hello".into(), phase: None },
+        });
+        push_pending(&mut pending, &mut next_group, &delta, 6144).unwrap();
+        assert!(!should_flush_immediately(&pending), "streaming deltas wait for BATCH_WINDOW");
+
+        let ended = WireMsg::Event(EventEnvelope {
+            session_id: "s1".into(),
+            seq: 2,
+            ts: 2,
+            event: AgentEvent::TurnEnded {
+                turn_id: "t1".into(),
+                outcome: "completed".into(),
+                error: None,
+                usage: None,
+                timing: None,
+                text: Some("hello".into()),
+            },
+        });
+        push_pending(&mut pending, &mut next_group, &ended, 6144).unwrap();
+        assert!(should_flush_immediately(&pending), "turn_ended flushes immediately");
+
+        pending.clear();
+        let reply = WireMsg::Response { id: "c:1:turn".into(), result: Some(json!({"ok": true})), error: None };
+        push_pending(&mut pending, &mut next_group, &reply, 6144).unwrap();
+        assert!(should_flush_immediately(&pending), "RPC responses flush immediately");
     }
 }
