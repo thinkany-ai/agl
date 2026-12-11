@@ -165,9 +165,10 @@ struct ProbeOutcome {
 }
 
 type FlightResult = std::result::Result<ProbeOutcome, String>;
+type InflightMap = HashMap<(PathBuf, String), broadcast::Sender<FlightResult>>;
 
-fn inflight_map() -> &'static Mutex<HashMap<(PathBuf, String), broadcast::Sender<FlightResult>>> {
-    static MAP: OnceLock<Mutex<HashMap<(PathBuf, String), broadcast::Sender<FlightResult>>>> = OnceLock::new();
+fn inflight_map() -> &'static Mutex<InflightMap> {
+    static MAP: OnceLock<Mutex<InflightMap>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

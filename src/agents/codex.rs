@@ -376,6 +376,7 @@ impl CodexDriver {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn server_request(p: &Peer, ap: &Approvals, qs: &Questions, tx: &DriverTx, gen: u64, id: Value, method: &str, params: &Value) {
     let key = id.to_string();
     let ask = |tool: &str, title: String, kind: Approval| {
