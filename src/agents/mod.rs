@@ -526,7 +526,14 @@ pub async fn detect(cfg: &Config, check_updates: bool) -> Vec<AgentInfo> {
             }
         }
     });
-    futures_util::future::join_all(probes).await
+    let results = futures_util::future::join_all(probes).await;
+    let ready: Vec<String> = results
+        .iter()
+        .filter(|a| a.available)
+        .map(|a| a.version.as_deref().map_or_else(|| a.id.clone(), |v| format!("{}({v})", a.id)))
+        .collect();
+    crate::daemon_log::info("agents", format!("detect: ready=[{}]", if ready.is_empty() { "none".into() } else { ready.join(", ") }));
+    results
 }
 
 /// What a built-in agent can do beyond code on this machine (AgentInfo
@@ -602,13 +609,27 @@ pub async fn list_models(cfg: &Config, id: &str) -> Result<Value> {
 
 /// Models an agent can run, optionally bypassing the local disk cache (`force`).
 pub async fn list_models_with_options(cfg: &Config, id: &str, force: bool) -> Result<Value> {
-    let Some(d) = find_def(cfg, id) else { bail!("unknown agent `{id}`") };
-    let Some(bin) = find_binary(&d) else {
-        models_cache::remove(id);
-        bail!("agent `{id}` is not installed");
-    };
-    let fp = models_cache::fingerprint_of(&bin, &d);
-    models_cache::resolve(id, fp, force, || probe_models_live(bin, d)).await
+    let res = async {
+        let Some(d) = find_def(cfg, id) else { bail!("unknown agent `{id}`") };
+        let Some(bin) = find_binary(&d) else {
+            models_cache::remove(id);
+            bail!("agent `{id}` is not installed");
+        };
+        let fp = models_cache::fingerprint_of(&bin, &d);
+        models_cache::resolve(id, fp, force, || probe_models_live(bin, d)).await
+    }
+    .await;
+    match &res {
+        Ok(val) if val["stale"].as_bool().unwrap_or(false) => {
+            crate::daemon_log::warn(
+                "agents",
+                format!("models probe degraded: agent={id} warning={}", val["warning"].as_str().unwrap_or("stale cache")),
+            );
+        }
+        Err(e) => crate::daemon_log::warn("agents", format!("models probe failed: agent={id} force={force} error={e:#}")),
+        _ => {}
+    }
+    res
 }
 
 async fn probe_models_live(bin: PathBuf, d: AgentDef) -> Result<Vec<Value>> {
