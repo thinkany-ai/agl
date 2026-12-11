@@ -24,7 +24,13 @@ const TURN: Duration = Duration::from_secs(24 * 3600);
 struct State {
     /// Updates are ignored while `session/load` replays history.
     live: bool,
+    is_antigravity: bool,
     wrote_text: bool,
+    /// Antigravity emits terminal runtime failures as a trailing `\n⚠ …\n`
+    /// message chunk and still answers `session/prompt` with `end_turn`.
+    /// Held `(raw_chunk, error)` until either the turn ends (reported as
+    /// `failed`) or later output proves the turn kept going (flushed as text).
+    inline_error: Option<(String, String)>,
     started_tools: std::collections::HashSet<String>,
     usage: Option<Value>,
     limit: usize,
@@ -72,7 +78,11 @@ impl AcpDriver {
         let peer = Peer::new(child.stdin.take().unwrap(), "acp");
         let stdout = child.stdout.take().unwrap();
         let tail = spawn_stderr_tail(child.stderr.take().unwrap());
-        let state = Arc::new(Mutex::new(State { limit: spec.tool_output_limit, ..Default::default() }));
+        let state = Arc::new(Mutex::new(State {
+            is_antigravity: spec.def.id == "antigravity",
+            limit: spec.tool_output_limit,
+            ..Default::default()
+        }));
         let approvals: Approvals = Arc::default();
 
         let gen = spec.generation;
@@ -253,6 +263,7 @@ impl AcpDriver {
         {
             let mut s = self.state.lock().unwrap();
             s.wrote_text = false;
+            s.inline_error = None;
             s.usage = None;
         }
         let (peer, tx, gen, sid, state) = (self.peer.clone(), self.tx.clone(), self.generation, self.session_id.clone(), self.state.clone());
@@ -260,17 +271,9 @@ impl AcpDriver {
         // The reply is the end of the turn.
         tokio::spawn(async move {
             let res = peer.request("session/prompt", params, TURN).await;
-            let usage = state.lock().unwrap().usage.take();
-            let msg = match res {
-                Ok(r) => match r["stopReason"].as_str().unwrap_or("end_turn") {
-                    "end_turn" => DriverMsg::TurnDone { outcome: "completed".into(), error: None, usage: usage.or(r.get("usage").cloned()), text: None },
-                    "cancelled" => DriverMsg::TurnDone { outcome: "aborted".into(), error: None, usage, text: None },
-                    other => DriverMsg::TurnDone { outcome: "failed".into(), error: Some(format!("stopped: {other}")), usage, text: None },
-                },
-                Err(e) if e.to_string().contains("process exited") => return,
-                Err(e) => DriverMsg::TurnDone { outcome: "failed".into(), error: Some(clean_error(&e.to_string())), usage, text: None },
-            };
-            let _ = tx.send((gen, msg));
+            if let Some(msg) = finish_prompt(res, &state) {
+                let _ = tx.send((gen, msg));
+            }
         });
         Ok(())
     }
@@ -458,6 +461,114 @@ fn content_text(v: &Value) -> String {
     }
 }
 
+fn finish_prompt(res: Result<Value>, state: &Arc<Mutex<State>>) -> Option<DriverMsg> {
+    let (usage, inline_error) = {
+        let mut s = state.lock().unwrap();
+        (s.usage.take(), s.inline_error.take().map(|(_, err)| err))
+    };
+    match res {
+        Ok(r) => match r["stopReason"].as_str().unwrap_or("end_turn") {
+            "end_turn" => {
+                let usage = usage.or_else(|| r.get("usage").cloned());
+                if let Some(err) = inline_error {
+                    Some(DriverMsg::TurnDone { outcome: "failed".into(), error: Some(clean_error(&err)), usage, text: None })
+                } else {
+                    Some(DriverMsg::TurnDone { outcome: "completed".into(), error: None, usage, text: None })
+                }
+            }
+            "cancelled" => Some(DriverMsg::TurnDone { outcome: "aborted".into(), error: None, usage, text: None }),
+            other => Some(DriverMsg::TurnDone { outcome: "failed".into(), error: Some(format!("stopped: {other}")), usage, text: None }),
+        },
+        Err(e) if e.to_string().contains("process exited") => None,
+        Err(e) => Some(DriverMsg::TurnDone { outcome: "failed".into(), error: Some(clean_error(&e.to_string())), usage, text: None }),
+    }
+}
+
+const GRPC_CODES: &[&str] = &[
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "DATA_LOSS",
+    "UNAUTHENTICATED",
+];
+
+fn has_code_tag(s: &str) -> bool {
+    let mut rest = s;
+    while let Some(i) = rest.find("(code ") {
+        let after = &rest[i + 6..];
+        let digits = after.strip_prefix('-').unwrap_or(after);
+        let n = digits.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if n > 0 && digits[n..].starts_with(')') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
+/// Recognize Antigravity's `\n⚠ <error>\n` inline failure banner without
+/// matching ordinary single-line warnings an assistant might write.
+fn antigravity_inline_error(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    let after_icon = trimmed.strip_prefix('⚠')?;
+    let after_vs = after_icon.strip_prefix('\u{fe0f}').unwrap_or(after_icon);
+    if !after_vs.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let body = after_vs.trim();
+    if body.is_empty() || body.contains('\n') || body.contains('\r') {
+        return None;
+    }
+    let is_grpc = GRPC_CODES.iter().any(|code| {
+        body.strip_prefix(code)
+            .is_some_and(|r| r.starts_with(':') || r.starts_with(" ("))
+    });
+    let low = body.to_ascii_lowercase();
+    let is_runtime_err = is_grpc
+        || has_code_tag(body)
+        || [
+            "agent executor error:",
+            "generating and executing:",
+            "transport error",
+            "json-rpc error:",
+            "stdiorpc:",
+            "request failed",
+            "stream failed",
+            "network error",
+            "authentication failed",
+            "auth failed",
+            "not logged in",
+            "login required",
+            "out of ai credits",
+            "quota exceeded",
+            "rate limit",
+        ]
+        .iter()
+        .any(|p| low.starts_with(p))
+        || ["context deadline exceeded", "connection reset by peer", "unexpected eof"]
+            .iter()
+            .any(|p| low.contains(p));
+    is_runtime_err.then(|| body.to_string())
+}
+
+fn flush_held_error(s: &mut State, out: &mut Vec<DriverMsg>) {
+    if let Some((raw, _)) = s.inline_error.take() {
+        s.wrote_text = true;
+        out.push(DriverMsg::Event(AgentEvent::TextDelta { text: raw, phase: None }));
+    }
+}
+
 fn map_update(u: &Value, state: &Arc<Mutex<State>>) -> Vec<DriverMsg> {
     let mut s = state.lock().unwrap();
     if !s.live {
@@ -470,8 +581,17 @@ fn map_update(u: &Value, state: &Arc<Mutex<State>>) -> Vec<DriverMsg> {
             if t.is_empty() {
                 return vec![];
             }
+            let mut out = Vec::new();
+            flush_held_error(&mut s, &mut out);
+            if s.is_antigravity {
+                if let Some(err) = antigravity_inline_error(&t) {
+                    s.inline_error = Some((t, err));
+                    return out;
+                }
+            }
             s.wrote_text = true;
-            ev(AgentEvent::TextDelta { text: t, phase: None })
+            out.push(DriverMsg::Event(AgentEvent::TextDelta { text: t, phase: None }));
+            out
         }
         "agent_thought_chunk" => ev(AgentEvent::Reasoning { text: content_text(&u["content"]) }),
         "tool_call" => {
@@ -480,6 +600,7 @@ fn map_update(u: &Value, state: &Arc<Mutex<State>>) -> Vec<DriverMsg> {
                 return vec![];
             }
             let mut out = Vec::new();
+            flush_held_error(&mut s, &mut out);
             if s.wrote_text {
                 s.wrote_text = false;
                 out.push(DriverMsg::Event(AgentEvent::TextDelta { text: "\n\n".into(), phase: None }));
@@ -646,5 +767,36 @@ mod tests {
     fn cleans_provider_errors() {
         let raw = r#"Internal error: {"error":{"message":"Permission denied: project suspended","code":403}}"#;
         assert_eq!(clean_error(raw), "Permission denied: project suspended");
+    }
+
+    #[test]
+    fn turns_antigravity_inline_error_chunk_into_failed_turn() {
+        let s = Arc::new(Mutex::new(State { live: true, is_antigravity: true, limit: 1024, ..Default::default() }));
+        let chunk = json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"}
+        });
+        assert!(map_update(&chunk, &s).is_empty(), "held back so clients do not render raw error as assistant reply");
+        let done = finish_prompt(Ok(json!({"stopReason": "end_turn", "usage": {"used": 10}})), &s).unwrap();
+        assert!(matches!(
+            done,
+            DriverMsg::TurnDone { outcome, error: Some(err), usage: Some(_), text: None }
+                if outcome == "failed" && err == "NOT_FOUND (code 404): Requested entity was not found."
+        ));
+
+        // If more assistant text arrives after a held line, flush it verbatim rather than dropping text.
+        assert!(map_update(&chunk, &s).is_empty());
+        let follow = map_update(&json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Continuing."}}), &s);
+        assert_eq!(follow.len(), 2);
+        let done_ok = finish_prompt(Ok(json!({"stopReason": "end_turn"})), &s).unwrap();
+        assert!(matches!(done_ok, DriverMsg::TurnDone { outcome, error: None, .. } if outcome == "completed"));
+
+        // Ordinary warning prose starting with ⚠ is never mistaken for a runtime failure.
+        for benign in ["⚠ 注意：该操作不可逆，请先备份。", "⚠️ Warning: deprecated option", "⚠ NOTE: check config"] {
+            let out = map_update(&json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": benign}}), &s);
+            assert_eq!(out.len(), 1, "benign warning `{benign}` must stream normally");
+            let end = finish_prompt(Ok(json!({"stopReason": "end_turn"})), &s).unwrap();
+            assert!(matches!(end, DriverMsg::TurnDone { outcome, error: None, .. } if outcome == "completed"));
+        }
     }
 }
