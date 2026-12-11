@@ -902,7 +902,22 @@ impl Manager {
     }
 
     fn emit(&self, shared: &Shared, event: AgentEvent) {
-        let session_id = shared.meta.lock().unwrap().id.clone();
+        let (session_id, agent) = {
+            let m = shared.meta.lock().unwrap();
+            (m.id.clone(), m.agent.clone())
+        };
+        if let AgentEvent::TurnEnded { turn_id, outcome, error, timing, .. } = &event {
+            if outcome == "failed" {
+                let elapsed = timing.as_ref().and_then(|t| t["total_ms"].as_u64()).unwrap_or(0);
+                crate::daemon_log::warn(
+                    "session",
+                    format!(
+                        "turn failed: session={session_id} agent={agent} turn={turn_id} elapsed_ms={elapsed} error={}",
+                        error.as_deref().unwrap_or("unknown")
+                    ),
+                );
+            }
+        }
         let env = EventEnvelope { session_id, seq: shared.seq.fetch_add(1, Ordering::SeqCst) + 1, ts: now_ms(), event };
         {
             let (limit, image_limit) = {
@@ -1584,14 +1599,14 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                     }
                     Err(e) => {
                         permit = None;
-                        let (sid, agent) = {
-                            let m = shared.meta.lock().unwrap();
-                            (m.id.clone(), m.agent.clone())
-                        };
-                        eprintln!("session {sid} ({agent}) start failed: {e:#}");
                         if let Some((turn_id, _)) = queue.pop_front() {
                             emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(format!("{e:#}")), usage: None, timing: None, text: None });
                         } else {
+                            let (sid, agent) = {
+                                let m = shared.meta.lock().unwrap();
+                                (m.id.clone(), m.agent.clone())
+                            };
+                            crate::daemon_log::error("session", format!("start failed: session={sid} agent={agent} error={e:#}"));
                             emit!(AgentEvent::Error { message: format!("warm-up failed: {e:#}") });
                         }
                         save_history(&shared);
@@ -1627,7 +1642,10 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         answer: String::new(),
                     })
                 }
-                Err(e) => emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(format!("{e:#}")), usage: None, timing: None, text: None }),
+                Err(e) => {
+                    emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(format!("{e:#}")), usage: None, timing: None, text: None });
+                    save_history(&shared);
+                }
             }
         }
         if current.is_none() && driver.is_some() && approvals.is_empty() && questions.is_empty() {

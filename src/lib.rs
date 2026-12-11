@@ -14,6 +14,7 @@ pub mod client;
 pub mod computer;
 pub mod config;
 pub mod daemon;
+pub(crate) mod daemon_log;
 pub mod hub;
 pub mod link;
 pub mod link_http;
