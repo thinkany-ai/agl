@@ -121,6 +121,11 @@ pub fn spawn_detached_daemon() -> Result<()> {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        cmd.creation_flags(crate::shellenv::CREATE_NO_WINDOW);
+    }
     cmd.spawn().context("start daemon")?;
     Ok(())
 }

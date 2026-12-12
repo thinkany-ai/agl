@@ -340,14 +340,17 @@ fn spawn(app_name: Option<&str>) -> Result<Helper> {
             (program, pre, Vec::new())
         }
     };
-    let mut child = tokio::process::Command::new(program)
-        .args(pre)
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(pre)
         .arg(HELPER_ARG)
         .args(post)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(crate::shellenv::CREATE_NO_WINDOW);
+    let mut child = cmd
         .spawn()
         .context("start the computer-use helper")?;
     let stdin = child.stdin.take().context("helper stdin")?;
