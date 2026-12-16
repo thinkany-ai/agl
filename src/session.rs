@@ -884,6 +884,19 @@ impl Manager {
         }
     }
 
+    /// Suspend every idle live warm session for `agent_id` (for example right
+    /// after a fresh login so the next turn resumes with new credentials).
+    pub fn suspend_idle_for_agent(&self, agent_id: &str) -> usize {
+        let mut count = 0;
+        for m in self.list() {
+            if m.agent == agent_id && m.live && is_idle(&m) {
+                self.suspend(&m.id);
+                count += 1;
+            }
+        }
+        count
+    }
+
     pub async fn shutdown_all(&self) {
         let txs: Vec<mpsc::UnboundedSender<Cmd>> = self.sessions.lock().unwrap().values().map(|h| h.tx.clone()).collect();
         let waits = txs.into_iter().map(|tx| async move {

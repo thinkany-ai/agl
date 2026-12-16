@@ -16,6 +16,7 @@
 //! late message from a replaced process is recognisable.
 
 mod acp;
+pub mod auth;
 mod claude;
 mod codex;
 pub mod error_class;
@@ -509,12 +510,13 @@ pub async fn detect(cfg: &Config, check_updates: bool) -> Vec<AgentInfo> {
             };
             let update = (check_updates && builtin && path.is_some())
                 .then(|| install::update_status(&d.id, version.as_deref(), latest_version.as_deref()).to_string());
+            let available = path.is_some();
             AgentInfo {
                 id: d.id.clone(),
                 name: d.name.clone(),
                 icon,
                 protocol: d.protocol.name().into(),
-                available: path.is_some(),
+                available,
                 install: builtin.then(|| install::install_info(&d.id, path.as_deref())).flatten(),
                 path: path.map(|p| p.display().to_string()),
                 version,
@@ -524,6 +526,7 @@ pub async fn detect(cfg: &Config, check_updates: bool) -> Vec<AgentInfo> {
                 latest_version,
                 update,
                 capabilities,
+                auth_actions: if builtin && available { auth::auth_actions(&d.id) } else { Vec::new() },
             }
         }
     });
