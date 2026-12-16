@@ -54,6 +54,7 @@ const AUTH_NEEDLES: &[&str] = &[
     "session expired",
     "invalid api key",
     "api key is invalid",
+    "api key is missing",
     "api key not set",
     "api key is not set",
     "credentials or api key are invalid",
@@ -177,9 +178,10 @@ mod tests {
             // Codex
             "resume codex thread 01a2: 401 Unauthorized",
             "Your access token could not be refreshed because your refresh token was already used.",
-            // Antigravity
+            // Antigravity / Gemini CLI
             "UNAUTHENTICATED: credentials expired",
             "Run agy login to authenticate",
+            "Gemini API key is missing or not configured.",
             // Wrapper text must not shadow auth root cause
             "agent process exited: Error: Authentication required. Please run 'agent login' first.",
         ];

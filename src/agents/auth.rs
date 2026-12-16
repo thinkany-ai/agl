@@ -28,7 +28,7 @@ const MAX_POLL_WAIT_MS: u64 = 2_000;
 /// Built-in agents that support managed login in M2.
 pub fn auth_actions(agent_id: &str) -> Vec<String> {
     match agent_id {
-        "cursor" | "codex" | "claude" | "antigravity" => vec!["login".into()],
+        "cursor" | "codex" | "claude" | "antigravity" | "gemini" => vec!["login".into()],
         _ => Vec::new(),
     }
 }
@@ -70,6 +70,9 @@ struct LoginCommandSpec {
     env_set: Vec<(String, String)>,
     env_remove: Vec<String>,
     opened_locally: bool,
+    /// When set, drive an ACP stdio session (`initialize` -> `authenticate`)
+    /// instead of a standalone PTY login subcommand (used by Gemini CLI).
+    acp_auth_method: Option<&'static str>,
 }
 
 fn login_command_spec(agent_id: &str, open_browser: bool) -> Option<LoginCommandSpec> {
@@ -83,6 +86,7 @@ fn login_command_spec(agent_id: &str, open_browser: bool) -> Option<LoginCommand
             },
             env_remove: Vec::new(),
             opened_locally: open_browser,
+            acp_auth_method: None,
         }),
         "codex" => Some(LoginCommandSpec {
             // Standard OAuth PKCE (`codex login`) works for all ChatGPT accounts
@@ -91,6 +95,7 @@ fn login_command_spec(agent_id: &str, open_browser: bool) -> Option<LoginCommand
             env_set: Vec::new(),
             env_remove: Vec::new(),
             opened_locally: true,
+            acp_auth_method: None,
         }),
         "claude" => Some(LoginCommandSpec {
             args: vec!["auth".into(), "login".into()],
@@ -101,6 +106,7 @@ fn login_command_spec(agent_id: &str, open_browser: bool) -> Option<LoginCommand
             },
             env_remove: vec!["ANTHROPIC_API_KEY".into()],
             opened_locally: open_browser,
+            acp_auth_method: None,
         }),
         "antigravity" => Some(LoginCommandSpec {
             args: if open_browser {
@@ -115,6 +121,20 @@ fn login_command_spec(agent_id: &str, open_browser: bool) -> Option<LoginCommand
                 "SSH_TTY".into(),
             ],
             opened_locally: open_browser,
+            acp_auth_method: None,
+        }),
+        "gemini" => Some(LoginCommandSpec {
+            // Gemini CLI has no standalone `gemini login` subcommand; drive its
+            // ACP `authenticate` RPC with `NO_BROWSER=true` so it emits the
+            // Google OAuth URL and accepts the authorization code via stdin.
+            args: vec!["--acp".into()],
+            env_set: vec![
+                ("NO_BROWSER".into(), "true".into()),
+                ("GEMINI_CLI_TRUST_WORKSPACE".into(), "true".into()),
+            ],
+            env_remove: Vec::new(),
+            opened_locally: false,
+            acp_auth_method: Some("oauth-personal"),
         }),
         _ => None,
     }
@@ -208,7 +228,11 @@ impl AuthLoginManager {
         let cfg_clone = cfg.clone();
         let lid = login_id.clone();
         tokio::spawn(async move {
-            run_login_task(lid, agent, bin, spec, cfg_clone, mgr, entry, input_rx, cancel_rx).await;
+            if let Some(method_id) = spec.acp_auth_method {
+                run_acp_login_task(lid, agent, bin, spec, method_id, cfg_clone, mgr, entry, input_rx, cancel_rx).await;
+            } else {
+                run_login_task(lid, agent, bin, spec, cfg_clone, mgr, entry, input_rx, cancel_rx).await;
+            }
         });
 
         Ok(json!({ "login_id": login_id, "agent": agent_id }))
@@ -383,6 +407,7 @@ impl OutputParser {
                 self.pending_url = Some(url);
             } else if self.emitted_url.as_deref() != Some(url.as_str()) {
                 self.emitted_url = Some(url.clone());
+                self.emitted_code_prompt = false;
                 out.push(AuthLoginEvent::AuthUrl {
                     url,
                     opened_locally: self.opened_locally,
@@ -495,6 +520,263 @@ fn is_code_prompt_line(line: &str) -> bool {
             || lower.contains("code here"))
 }
 
+enum AcpReply {
+    InitOk,
+    AuthOk,
+    AuthErr(String),
+}
+
+fn parse_acp_reply_line(line: &str) -> Option<AcpReply> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let id = val.get("id")?.as_i64()?;
+    match id {
+        1 => Some(AcpReply::InitOk),
+        2 => {
+            if let Some(err) = val.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("authentication failed");
+                Some(AcpReply::AuthErr(msg.to_string()))
+            } else {
+                Some(AcpReply::AuthOk)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn complete_login_success(
+    login_id: &str,
+    agent: &str,
+    cfg: &Config,
+    mgr: &Arc<Manager>,
+    entry: &Arc<LoginEntry>,
+) {
+    let suspended = mgr.suspend_idle_for_agent(agent);
+    models_cache::remove(agent);
+    crate::daemon_log::info(
+        "auth",
+        format!("login succeeded: id={login_id} agent={agent} suspended_sessions={suspended}"),
+    );
+    // Notify the client immediately; warm the models cache in the background
+    // so the sign-in dialog does not stall for 3-15s waiting on CLI model probing.
+    entry.push(AuthLoginEvent::Result {
+        outcome: "logged_in".into(),
+        reason: None,
+        suspended_sessions: Some(suspended),
+    });
+    let warm_cfg = cfg.clone();
+    let warm_agent = agent.to_string();
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(15),
+            super::list_models_with_options(&warm_cfg, &warm_agent, true),
+        )
+        .await;
+    });
+}
+
+async fn run_acp_login_task(
+    login_id: String,
+    agent: String,
+    bin: std::path::PathBuf,
+    spec: LoginCommandSpec,
+    method_id: &'static str,
+    cfg: Config,
+    mgr: Arc<Manager>,
+    entry: Arc<LoginEntry>,
+    mut input_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    crate::daemon_log::info(
+        "auth",
+        format!("acp login start: id={login_id} agent={agent} method={method_id}"),
+    );
+
+    let mut cmd = tokio::process::Command::new(&bin);
+    cmd.args(&spec.args);
+    crate::shellenv::apply(&mut cmd);
+    for k in &spec.env_remove {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &spec.env_set {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            crate::daemon_log::warn(
+                "auth",
+                format!("acp login spawn failed: id={login_id} agent={agent} error={e:#}"),
+            );
+            entry.push(AuthLoginEvent::Result {
+                outcome: "failed".into(),
+                reason: Some("process_failed".into()),
+                suspended_sessions: None,
+            });
+            return;
+        }
+    };
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+
+    // Drain stderr in the background so the child never blocks on a full pipe.
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok(n) = stderr.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+
+    let init_req = format!(
+        "{}\n",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": { "name": "agl", "version": crate::protocol::VERSION }
+            }
+        })
+    );
+    if stdin.write_all(init_req.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+        stderr_task.abort();
+        super::kill_tree(&mut child).await;
+        entry.push(AuthLoginEvent::Result {
+            outcome: "failed".into(),
+            reason: Some("process_failed".into()),
+            suspended_sessions: None,
+        });
+        return;
+    }
+
+    let mut parser = OutputParser::new(&agent, spec.opened_locally);
+    let mut line_carry = String::new();
+    let mut auth_sent = false;
+    let mut buf = [0u8; 4096];
+    let deadline = tokio::time::sleep(LOGIN_TIMEOUT);
+    tokio::pin!(deadline);
+
+    enum AcpOutcome {
+        LoggedIn,
+        Failed(&'static str),
+        Cancelled,
+        TimedOut,
+    }
+
+    let outcome = loop {
+        tokio::select! {
+            _ = &mut cancel_rx => break AcpOutcome::Cancelled,
+            _ = &mut deadline => break AcpOutcome::TimedOut,
+            Some(code) = input_rx.recv() => {
+                let payload = format!("{code}\n");
+                if stdin.write_all(payload.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                    break AcpOutcome::Failed("process_failed");
+                }
+            }
+            read = stdout.read(&mut buf) => {
+                let n = match read {
+                    Ok(0) => break AcpOutcome::Failed("rejected"),
+                    Ok(n) => n,
+                    Err(_) => break AcpOutcome::Failed("process_failed"),
+                };
+                let text = String::from_utf8_lossy(&buf[..n]);
+                for ev in parser.feed(&text) {
+                    entry.push(ev);
+                }
+                line_carry.push_str(&strip_ansi(&text));
+                let mut finished: Option<AcpOutcome> = None;
+                while let Some(pos) = line_carry.find('\n') {
+                    let line = line_carry[..pos].trim().to_string();
+                    line_carry.drain(..=pos);
+                    match parse_acp_reply_line(&line) {
+                        Some(AcpReply::InitOk) if !auth_sent => {
+                            auth_sent = true;
+                            let auth_req = format!(
+                                "{}\n",
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": 2,
+                                    "method": "authenticate",
+                                    "params": { "methodId": method_id }
+                                })
+                            );
+                            if stdin.write_all(auth_req.as_bytes()).await.is_err() || stdin.flush().await.is_err() {
+                                finished = Some(AcpOutcome::Failed("process_failed"));
+                                break;
+                            }
+                        }
+                        Some(AcpReply::AuthOk) => {
+                            finished = Some(AcpOutcome::LoggedIn);
+                            break;
+                        }
+                        Some(AcpReply::AuthErr(msg)) => {
+                            crate::daemon_log::warn(
+                                "auth",
+                                format!("acp login rejected: id={login_id} agent={agent} error={msg}"),
+                            );
+                            finished = Some(AcpOutcome::Failed("rejected"));
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(done) = finished {
+                    break done;
+                }
+            }
+        }
+    };
+
+    stderr_task.abort();
+    super::kill_tree(&mut child).await;
+
+    match outcome {
+        AcpOutcome::LoggedIn => complete_login_success(&login_id, &agent, &cfg, &mgr, &entry),
+        AcpOutcome::Cancelled => {
+            crate::daemon_log::info("auth", format!("acp login cancelled: id={login_id} agent={agent}"));
+            entry.push(AuthLoginEvent::Result {
+                outcome: "cancelled".into(),
+                reason: None,
+                suspended_sessions: None,
+            });
+        }
+        AcpOutcome::TimedOut => {
+            crate::daemon_log::warn("auth", format!("acp login timed out: id={login_id} agent={agent}"));
+            entry.push(AuthLoginEvent::Result {
+                outcome: "failed".into(),
+                reason: Some("timed_out".into()),
+                suspended_sessions: None,
+            });
+        }
+        AcpOutcome::Failed(reason) => {
+            entry.push(AuthLoginEvent::Result {
+                outcome: "failed".into(),
+                reason: Some(reason.into()),
+                suspended_sessions: None,
+            });
+        }
+    }
+}
+
 async fn run_login_task(
     login_id: String,
     agent: String,
@@ -599,28 +881,7 @@ async fn run_login_task(
             let _ = tokio::time::timeout(Duration::from_millis(250), read_task).await;
             let ok = status.map(|s| s.success()).unwrap_or(false);
             if ok {
-                let suspended = mgr.suspend_idle_for_agent(&agent);
-                models_cache::remove(&agent);
-                crate::daemon_log::info(
-                    "auth",
-                    format!("login succeeded: id={login_id} agent={agent} suspended_sessions={suspended}"),
-                );
-                // Notify the client immediately; warm the models cache in the background
-                // so the sign-in dialog does not stall for 3-15s waiting on CLI model probing.
-                entry.push(AuthLoginEvent::Result {
-                    outcome: "logged_in".into(),
-                    reason: None,
-                    suspended_sessions: Some(suspended),
-                });
-                let warm_cfg = cfg.clone();
-                let warm_agent = agent.clone();
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(15),
-                        super::list_models_with_options(&warm_cfg, &warm_agent, true),
-                    )
-                    .await;
-                });
+                complete_login_success(&login_id, &agent, &cfg, &mgr, &entry);
             } else {
                 crate::daemon_log::warn("auth", format!("login failed: id={login_id} agent={agent}"));
                 entry.push(AuthLoginEvent::Result {
@@ -773,12 +1034,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_real_gemini_acp_no_browser_output() {
+        let mut p = OutputParser::new("gemini", false);
+        let sample = "\x1b[?1049h\x1b[2J\x1b[H\x1b[?1006l\x1b[?1002l\x1b[<u\x1b[?7h\
+            Please visit the following URL to authorize the application:\n\n\
+            https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=abc\n\n\
+            Enter the authorization code: ";
+        let events = p.feed(sample);
+        assert_eq!(
+            events,
+            vec![
+                AuthLoginEvent::AuthUrl {
+                    url: "https://accounts.google.com/o/oauth2/v2/auth?redirect_uri=https%3A%2F%2Fcodeassist.google.com%2Fauthcode&state=abc".into(),
+                    opened_locally: false,
+                },
+                AuthLoginEvent::CodePrompt {
+                    prompt: "Enter the authorization code:".into(),
+                    allow_callback_url: false,
+                },
+            ]
+        );
+        assert!(matches!(
+            parse_acp_reply_line(r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}"#),
+            Some(AcpReply::InitOk)
+        ));
+        assert!(matches!(
+            parse_acp_reply_line(r#"{"jsonrpc":"2.0","id":2,"result":null}"#),
+            Some(AcpReply::AuthOk)
+        ));
+        assert!(matches!(
+            parse_acp_reply_line(r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"denied"}}"#),
+            Some(AcpReply::AuthErr(_))
+        ));
+    }
+
+    #[test]
     fn allowlists_only_m2_agents_and_strips_ssh_for_antigravity() {
         assert_eq!(auth_actions("cursor"), vec!["login"]);
         assert_eq!(auth_actions("codex"), vec!["login"]);
         assert_eq!(auth_actions("claude"), vec!["login"]);
         assert_eq!(auth_actions("antigravity"), vec!["login"]);
+        assert_eq!(auth_actions("gemini"), vec!["login"]);
         assert!(auth_actions("custom-foo").is_empty());
+
+        let gemini = login_command_spec("gemini", false).unwrap();
+        assert_eq!(gemini.args, vec!["--acp"]);
+        assert_eq!(gemini.acp_auth_method, Some("oauth-personal"));
+        assert!(gemini.env_set.contains(&("NO_BROWSER".into(), "true".into())));
 
         let agy = login_command_spec("antigravity", false).unwrap();
         assert_eq!(agy.args, vec!["login", "--no-browser"]);
