@@ -165,9 +165,13 @@ pub fn args(def: &AgentDef, home: &Path) -> Vec<String> {
     match (isolation(def), def.protocol, def.id.as_str()) {
         (Some(Isolation::Home), Protocol::Codex, _) => {
             // Codex accepts bundled plugins only under the active CODEX_HOME;
-            // override the shared config's source path through our `.tmp` link.
+            // override an existing `marketplaces.openai-bundled` entry's source
+            // path through our `.tmp` link without fabricating a partial table.
             let bundled = home.join(".tmp").join("bundled-marketplaces").join("openai-bundled");
-            if bundled.is_dir() {
+            let configured = std::fs::read_to_string(home.join("config.toml"))
+                .ok()
+                .is_some_and(|cfg| has_codex_bundled_marketplace(&cfg));
+            if bundled.is_dir() && configured {
                 if let Ok(value) = serde_json::to_string(&bundled.display().to_string()) {
                     return vec!["-c".into(), format!("marketplaces.openai-bundled.source={value}")];
                 }
@@ -277,6 +281,46 @@ fn codex_shareable(source: &Path) -> bool {
     let store = top_level(&config, "cli_auth_credentials_store");
     let provider = top_level(&config, "model_provider");
     matches!(store.as_deref(), None | Some("file")) && matches!(provider.as_deref(), None | Some("openai"))
+}
+
+/// Whether a Codex `config.toml` declares `marketplaces.openai-bundled`.
+fn has_codex_bundled_marketplace(config: &str) -> bool {
+    fn segs(s: &str) -> Vec<&str> {
+        s.split('.')
+            .map(|p| p.trim().trim_matches(|c| c == '"' || c == '\''))
+            .collect()
+    }
+    let mut in_root = true;
+    let mut in_marketplaces = false;
+    for raw in config.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if header.starts_with('[') {
+                in_root = false;
+                in_marketplaces = false;
+                continue;
+            }
+            let parts = segs(header);
+            if parts.as_slice() == ["marketplaces", "openai-bundled"] {
+                return true;
+            }
+            in_root = false;
+            in_marketplaces = parts.as_slice() == ["marketplaces"];
+            continue;
+        }
+        if let Some((lhs, _)) = line.split_once('=') {
+            let parts = segs(lhs);
+            if in_root && parts.starts_with(&["marketplaces", "openai-bundled"])
+                || in_marketplaces && parts.first() == Some(&"openai-bundled")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// A top-level string setting of a `config.toml` (before the first table).
@@ -611,7 +655,17 @@ mod tests {
             assert!(!home.join(isolated).exists(), "{isolated} must stay isolated");
         }
 
-        // Launch args override openai-bundled marketplace source into the isolated home.
+        // Without `[marketplaces.openai-bundled]` in config.toml, args() stays
+        // empty so we never fabricate a partial table missing `source_type`.
+        assert!(args(&agent("codex"), &home).is_empty());
+
+        // Once config.toml declares the bundled marketplace, launch args
+        // override its source path into the isolated home.
+        std::fs::write(
+            src.join("config.toml"),
+            "model = \"x\"\n\n[marketplaces.openai-bundled]\nsource_type = \"local\"\nsource = \"/old/path\"\n",
+        )
+        .unwrap();
         let codex_args = args(&agent("codex"), &home);
         let expected_source = serde_json::to_string(&home.join(".tmp/bundled-marketplaces/openai-bundled").display().to_string()).unwrap();
         assert_eq!(codex_args, vec!["-c".to_string(), format!("marketplaces.openai-bundled.source={expected_source}")]);
@@ -622,6 +676,18 @@ mod tests {
 
         std::fs::remove_dir_all(&src).unwrap();
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn detects_codex_bundled_marketplace_in_config_toml() {
+        assert!(has_codex_bundled_marketplace("[marketplaces.openai-bundled]\nsource_type = \"local\"\n"));
+        assert!(has_codex_bundled_marketplace("[marketplaces.\"openai-bundled\"] # bundled\nsource_type = \"local\"\n"));
+        assert!(has_codex_bundled_marketplace("[marketplaces]\n\"openai-bundled\" = { source_type = \"local\" }\n"));
+        assert!(has_codex_bundled_marketplace("marketplaces.openai-bundled.source_type = \"local\"\n"));
+        assert!(!has_codex_bundled_marketplace(""));
+        assert!(!has_codex_bundled_marketplace("# [marketplaces.openai-bundled]\n"));
+        assert!(!has_codex_bundled_marketplace("[plugins.\"browser@openai-bundled\"]\nenabled = true\n"));
+        assert!(!has_codex_bundled_marketplace("[other]\nopenai-bundled = true\n"));
     }
 
     #[cfg(unix)]
