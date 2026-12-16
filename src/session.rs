@@ -1402,6 +1402,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
     let mut resume_retried = false;
     let mut early_resume_failures = 0u32;
     let mut consecutive_early_crashes = 0u32;
+    let mut circuit_until: Option<Instant> = None;
     let mut launch_ms: Option<u64> = None;
     let mut launch_open_steps: Option<Vec<agents::OpenStep>> = None;
     let mut running_spec_hash: Option<String> = None;
@@ -1814,34 +1815,67 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                                 consecutive_early_crashes,
                                 process_exited: true,
                             });
-                            if let ExitAction::ResetBadNativeId { reason: reset_reason } = action {
-                                resume_retried = true;
-                                early_resume_failures = 0;
-                                shared.meta.lock().unwrap().native_id = None;
-                                crate::daemon_log::warn("session", format!("resetting bad native_id after early exit: agent={agent} reason={reset_reason}"));
-                                emit!(AgentEvent::Error {
-                                    message: "the agent exited repeatedly while resuming; starting a fresh conversation".into(),
-                                });
-                                mgr.persist();
-                                queue.push_front((r.turn_id, r.prompt));
-                                mgr.set_status(&shared, "suspended");
-                                continue;
-                            }
-                            let (outcome, error) = if r.aborting.is_some() {
-                                ("aborted".to_string(), None)
-                            } else if action == ExitAction::CircuitBreak {
-                                (
-                                    "failed".to_string(),
-                                    Some(format!(
+                            match action {
+                                ExitAction::CredentialFallback => {
+                                    shared.meta.lock().unwrap().use_login = true;
+                                    mgr.claude_use_login.store(true, Ordering::SeqCst);
+                                    let _ = config::write_private(&config::home().join("state.json"), json!({"claude_use_login": true}).to_string().as_bytes());
+                                    emit!(AgentEvent::Retrying { message: "API key rejected; retrying with the CLI's own login".into() });
+                                    queue.push_front((r.turn_id, r.prompt));
+                                    mgr.set_status(&shared, "suspended");
+                                    continue;
+                                }
+                                ExitAction::ResetBadNativeId { reason: reset_reason } => {
+                                    resume_retried = true;
+                                    early_resume_failures = 0;
+                                    shared.meta.lock().unwrap().native_id = None;
+                                    crate::daemon_log::warn("session", format!("resetting bad native_id after early exit: agent={agent} reason={reset_reason}"));
+                                    emit!(AgentEvent::Error {
+                                        message: "the agent exited repeatedly while resuming; starting a fresh conversation".into(),
+                                    });
+                                    mgr.persist();
+                                    queue.push_front((r.turn_id, r.prompt));
+                                    mgr.set_status(&shared, "suspended");
+                                    continue;
+                                }
+                                ExitAction::CircuitBreak => {
+                                    let cb_err = format!(
                                         "{err_msg} (circuit breaker: {consecutive_early_crashes} consecutive early crashes without output)"
-                                    )),
-                                )
-                            } else {
-                                ("failed".to_string(), Some(err_msg))
-                            };
-                            let t = timing(&r);
-                            emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, usage: None, timing: Some(t), text: None });
-                            save_history(&shared);
+                                    );
+                                    consecutive_early_crashes = 0;
+                                    circuit_until = Some(Instant::now() + EARLY_CRASH_WINDOW);
+                                    let t = timing(&r);
+                                    emit!(AgentEvent::TurnEnded {
+                                        turn_id: r.turn_id,
+                                        outcome: "failed".into(),
+                                        error: Some(cb_err.clone()),
+                                        usage: None,
+                                        timing: Some(t),
+                                        text: None,
+                                    });
+                                    for (queued_id, _) in queue.drain(..) {
+                                        emit!(AgentEvent::TurnEnded {
+                                            turn_id: queued_id,
+                                            outcome: "failed".into(),
+                                            error: Some(cb_err.clone()),
+                                            usage: None,
+                                            timing: None,
+                                            text: None,
+                                        });
+                                    }
+                                    save_history(&shared);
+                                }
+                                ExitAction::Finish => {
+                                    let (outcome, error) = if r.aborting.is_some() {
+                                        ("aborted".to_string(), None)
+                                    } else {
+                                        ("failed".to_string(), Some(err_msg))
+                                    };
+                                    let t = timing(&r);
+                                    emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, usage: None, timing: Some(t), text: None });
+                                    save_history(&shared);
+                                }
+                            }
                         }
                         mgr.set_status(&shared, "suspended");
                     }
@@ -1926,6 +1960,31 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                 if queue.is_empty() {
                     mgr.set_status(&shared, "suspended");
                 }
+            }
+        }
+
+        // Circuit-breaker cooldown: fail queued turns fast without respawning a
+        // crashing CLI until the cooldown window elapses.
+        if let Some(until) = circuit_until {
+            if Instant::now() < until {
+                warm_requested = false;
+                if !queue.is_empty() {
+                    let secs = until.saturating_duration_since(Instant::now()).as_secs().max(1);
+                    let msg = format!("circuit breaker active after repeated early crashes; retry in {secs}s");
+                    for (queued_id, _) in queue.drain(..) {
+                        emit!(AgentEvent::TurnEnded {
+                            turn_id: queued_id,
+                            outcome: "failed".into(),
+                            error: Some(msg.clone()),
+                            usage: None,
+                            timing: None,
+                            text: None,
+                        });
+                    }
+                    save_history(&shared);
+                }
+            } else {
+                circuit_until = None;
             }
         }
 
