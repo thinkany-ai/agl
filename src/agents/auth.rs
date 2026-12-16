@@ -85,14 +85,12 @@ fn login_command_spec(agent_id: &str, open_browser: bool) -> Option<LoginCommand
             opened_locally: open_browser,
         }),
         "codex" => Some(LoginCommandSpec {
-            args: if open_browser {
-                vec!["login".into()]
-            } else {
-                vec!["login".into(), "--device-auth".into()]
-            },
+            // Standard OAuth PKCE (`codex login`) works for all ChatGPT accounts
+            // without requiring users to enable Device Code Auth in ChatGPT Security Settings.
+            args: vec!["login".into()],
             env_set: Vec::new(),
             env_remove: Vec::new(),
-            opened_locally: open_browser,
+            opened_locally: true,
         }),
         "claude" => Some(LoginCommandSpec {
             args: vec!["auth".into(), "login".into()],
@@ -363,10 +361,18 @@ impl OutputParser {
                 self.inspect_line(&line, &mut out);
             }
         }
-        // Also inspect the unterminated tail for prompt lines (e.g. "Paste ...:")
+        // Also inspect the unterminated tail only for interactive prompt lines
+        // (e.g. "Paste the authorization code ...:"). Avoid extracting URLs from
+        // unterminated chunks so long OAuth URLs split across reads aren't truncated.
         let tail = self.carry.trim().to_string();
-        if !tail.is_empty() {
-            self.inspect_line(&tail, &mut out);
+        if !tail.is_empty() && !self.emitted_code_prompt && is_code_prompt_line(&tail) {
+            self.emitted_code_prompt = true;
+            out.push(AuthLoginEvent::CodePrompt {
+                prompt: tail.clone(),
+                allow_callback_url: tail.to_ascii_lowercase().contains("url")
+                    || self.agent == "antigravity"
+                    || self.agent == "claude",
+            });
         }
         out
     }
@@ -708,6 +714,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_real_codex_standard_login_output() {
+        let mut p = OutputParser::new("codex", true);
+        let sample = "Starting local login server on http://localhost:1455.\r\n\
+            If your browser did not open, navigate to this URL to authenticate:\r\n\
+            \r\n\
+            https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_123&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=abc\r\n\
+            \r\n\
+            On a remote or headless machine? Use `codex login --device-auth` instead.\r\n";
+        let events = p.feed(sample);
+        assert_eq!(
+            events,
+            vec![AuthLoginEvent::AuthUrl {
+                url: "https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_123&redirect_uri=http%3A%2F%2F127.0.0.1%3A1455%2Fauth%2Fcallback&state=abc".into(),
+                opened_locally: true,
+            }]
+        );
+    }
+
+    #[test]
     fn parses_real_codex_device_auth_output() {
         let mut p = OutputParser::new("codex", false);
         let sample = "Welcome to Codex\r\n\
@@ -763,7 +788,8 @@ mod tests {
         let cursor = login_command_spec("cursor", false).unwrap();
         assert!(cursor.env_set.contains(&("NO_OPEN_BROWSER".into(), "1".into())));
 
-        let codex_remote = login_command_spec("codex", false).unwrap();
-        assert_eq!(codex_remote.args, vec!["login", "--device-auth"]);
+        let codex = login_command_spec("codex", false).unwrap();
+        assert_eq!(codex.args, vec!["login"]);
+        assert!(codex.opened_locally);
     }
 }
