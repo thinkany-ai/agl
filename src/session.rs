@@ -1156,6 +1156,73 @@ enum ExitAction {
     Finish,
 }
 
+/// Errors caused by external auth, quota/rate-limit, network, or model
+/// availability problems rather than a corrupt resumed native session.
+/// Never clear `native_id` on these errors so long conversations are not lost.
+fn is_non_resume_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        // Auth / login expiry
+        "401",
+        "unauthorized",
+        "unauthenticated",
+        "not logged in",
+        "login required",
+        "please run /login",
+        "sign-in required",
+        "sign in again",
+        "re-authenticate",
+        "token expired",
+        "session expired",
+        "credentials expired",
+        "invalid api key",
+        "invalid x-api-key",
+        "authentication failed",
+        "authentication_error",
+        "access token could not be refreshed",
+        "token_revoked",
+        "token_invalidated",
+        // Quota / rate limit / overload
+        "429",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "quota",
+        "credit balance",
+        "usage limit",
+        "billing",
+        "overloaded",
+        "529",
+        "503",
+        // Network / transport / timeout
+        "econnrefused",
+        "econnreset",
+        "etimedout",
+        "enotfound",
+        "dns",
+        "network error",
+        "network is unreachable",
+        "socket hang up",
+        "connection reset",
+        "connection refused",
+        "fetch failed",
+        "tls",
+        "ssl",
+        "certificate",
+        "timed out",
+        "timeout",
+        // Model availability
+        "model_not_found",
+        "model not found",
+        "unsupported model",
+        "invalid model",
+        "does not exist",
+        "not available on your",
+        "not supported when using",
+    ];
+    PATTERNS.iter().any(|p| e.contains(p))
+}
+
 /// Pure decision function centralizing turn-failure and early-exit recovery:
 /// API-key fallback, broken-resume auto-reset, and early-crash circuit breaking.
 fn plan_exit(f: &ExitFacts<'_>) -> ExitAction {
@@ -1169,13 +1236,133 @@ fn plan_exit(f: &ExitFacts<'_>) -> ExitAction {
         return ExitAction::ResetBadNativeId { reason: "missing_session_id" };
     }
     let early_zero = !f.had_activity && f.elapsed <= EARLY_CRASH_WINDOW;
-    if early_zero && f.has_native_id && !f.resume_retried && f.early_resume_failures >= EARLY_RESUME_RESET_THRESHOLD {
+    if f.process_exited
+        && early_zero
+        && !is_non_resume_error(f.error)
+        && f.has_native_id
+        && !f.resume_retried
+        && f.early_resume_failures >= EARLY_RESUME_RESET_THRESHOLD
+    {
         return ExitAction::ResetBadNativeId { reason: "repeated_early_resume_crash" };
     }
-    if f.process_exited && early_zero && f.consecutive_early_crashes >= EARLY_CRASH_CIRCUIT_THRESHOLD {
+    if f.process_exited
+        && early_zero
+        && !is_non_resume_error(f.error)
+        && f.consecutive_early_crashes >= EARLY_CRASH_CIRCUIT_THRESHOLD
+    {
         return ExitAction::CircuitBreak;
     }
     ExitAction::Finish
+}
+
+fn normalize_lexical(path: &std::path::Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(n) => out.push(n),
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn canonicalize_existing_prefix(path: &std::path::Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            return tail.into_iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                cur = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Whether `raw_path` resolves inside `cwd` without touching `.git`.
+fn path_allowed_in_auto(cwd: &std::path::Path, raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let given = expand_home(PathBuf::from(trimmed));
+    let joined = if given.is_absolute() { given } else { cwd.join(given) };
+    let Some(norm_target) = normalize_lexical(&joined) else {
+        return false;
+    };
+    let Some(norm_cwd) = normalize_lexical(cwd) else {
+        return false;
+    };
+    let real_cwd = canonicalize_existing_prefix(&norm_cwd);
+    let real_target = canonicalize_existing_prefix(&norm_target);
+    let Ok(rel) = real_target.strip_prefix(&real_cwd) else {
+        return false;
+    };
+    !rel.components().any(|c| c.as_os_str() == ".git")
+}
+
+fn is_dangerous_auto_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let padded = format!(" {lower} ");
+    padded.contains(" sudo ")
+        || padded.contains(" rm -rf / ")
+        || padded.contains(" rm -fr / ")
+        || padded.contains(" rm -rf ~")
+        || padded.contains(" rm -fr ~")
+        || padded.contains(" mkfs")
+        || padded.contains(" dd if=")
+        || lower.contains(".git/")
+        || lower.ends_with("/.git")
+}
+
+/// Non-interactive permission decision for a tool request under `access`.
+/// Aligns `auto` across Claude/ACP with Codex's non-interactive `workspace-write`
+/// policy so headless hubs never hang in `waiting`: workspace-scoped edits and
+/// ordinary commands are allowed, while out-of-workspace file writes, `.git`
+/// writes, and privilege-escalating/destructive commands are denied immediately.
+fn permission_policy(
+    access: &str,
+    allow_session: bool,
+    tool: &str,
+    input: &Value,
+    cwd: &std::path::Path,
+) -> Option<(Decision, &'static str)> {
+    match access {
+        "read_only" => Some((Decision::Deny, "policy")),
+        "full" => Some((Decision::Allow, "policy")),
+        "auto" => {
+            let lower = tool.to_ascii_lowercase();
+            if matches!(lower.as_str(), "edit" | "write" | "write_file" | "file_write" | "multiedit" | "notebookedit") {
+                let target = input["file_path"]
+                    .as_str()
+                    .or_else(|| input["path"].as_str())
+                    .or_else(|| input["notebook_path"].as_str());
+                if target.is_some_and(|p| !path_allowed_in_auto(cwd, p)) {
+                    return Some((Decision::Deny, "policy"));
+                }
+            } else if matches!(lower.as_str(), "bash" | "shell" | "command" | "execute") {
+                let cmd = input["command"].as_str().or_else(|| input["cmd"].as_str()).unwrap_or_default();
+                if is_dangerous_auto_command(cmd) {
+                    return Some((Decision::Deny, "policy"));
+                }
+            }
+            Some((Decision::Allow, "policy"))
+        }
+        _ if allow_session => Some((Decision::AllowSession, "session")),
+        _ => None,
+    }
 }
 
 struct Pending {
@@ -1418,18 +1605,13 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         mgr.persist();
                     }
                     DriverMsg::Permission(ask) => {
-                        let (access, allow_session) = {
+                        let (access, allow_session, cwd) = {
                             let m = shared.meta.lock().unwrap();
-                            (m.access.clone(), m.allow_session)
+                            (m.access.clone(), m.allow_session, m.cwd.clone())
                         };
                         let request_id = short_id();
                         let timeout = mgr.cfg.read().unwrap().approval_timeout_secs;
-                        let policy = match access.as_str() {
-                            "read_only" => Some((Decision::Deny, "policy")),
-                            "full" => Some((Decision::Allow, "policy")),
-                            _ if allow_session => Some((Decision::AllowSession, "session")),
-                            _ => None,
-                        };
+                        let policy = permission_policy(&access, allow_session, &ask.tool, &ask.input, &cwd);
                         let decided_by = policy.filter(|_| driver.is_some()).map(|(_, by)| by.to_string());
                         emit!(AgentEvent::PermissionRequest {
                             request_id: request_id.clone(),
@@ -1515,8 +1697,6 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                             early_resume_failures = 0;
                             consecutive_early_crashes = 0;
                             resume_retried = false;
-                        } else if outcome == "failed" && elapsed <= EARLY_CRASH_WINDOW && native.is_some() {
-                            early_resume_failures = early_resume_failures.saturating_add(1);
                         }
                         match plan_exit(&ExitFacts {
                             outcome: &outcome,
@@ -1605,7 +1785,11 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                             } else {
                                 format!("agent process exited: {reason}")
                             };
-                            if r.aborting.is_none() && !r.activity && elapsed <= EARLY_CRASH_WINDOW {
+                            if r.aborting.is_none()
+                                && !r.activity
+                                && elapsed <= EARLY_CRASH_WINDOW
+                                && !is_non_resume_error(&err_msg)
+                            {
                                 consecutive_early_crashes = consecutive_early_crashes.saturating_add(1);
                                 if native.is_some() {
                                     early_resume_failures = early_resume_failures.saturating_add(1);
@@ -2095,6 +2279,35 @@ mod tests {
             }),
             ExitAction::CircuitBreak
         );
+        // External auth / rate-limit / network / model errors never reset native_id
+        // or trip the early-crash circuit breaker, even after repeated failures.
+        for external in [
+            "HTTP 401 Unauthorized: token expired",
+            "429 Too Many Requests: rate limit exceeded",
+            "network error: ECONNRESET while connecting",
+            "model_not_found: requested model does not exist",
+        ] {
+            assert_eq!(
+                plan_exit(&ExitFacts {
+                    error: external,
+                    early_resume_failures: 5,
+                    consecutive_early_crashes: 5,
+                    ..base.clone()
+                }),
+                ExitAction::Finish,
+                "must preserve native_id on external error: {external}"
+            );
+        }
+        // Non-exit TurnDone failures do not trigger repeated_early_resume_crash.
+        assert_eq!(
+            plan_exit(&ExitFacts {
+                process_exited: false,
+                early_resume_failures: 5,
+                consecutive_early_crashes: 5,
+                ..base.clone()
+            }),
+            ExitAction::Finish
+        );
         assert_eq!(
             plan_exit(&ExitFacts { had_activity: true, early_resume_failures: 5, consecutive_early_crashes: 5, ..base.clone() }),
             ExitAction::Finish
@@ -2103,5 +2316,46 @@ mod tests {
             plan_exit(&ExitFacts { aborting: true, early_resume_failures: 5, consecutive_early_crashes: 5, ..base }),
             ExitAction::Finish
         );
+    }
+
+    #[test]
+    fn auto_access_resolves_permissions_non_interactively_within_workspace() {
+        let cwd = std::env::temp_dir().join(format!("agl-auto-perm-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // Workspace edits and normal commands auto-allow without hanging in waiting.
+        assert_eq!(
+            permission_policy("auto", false, "Write", &json!({"file_path": "src/main.rs"}), &cwd),
+            Some((Decision::Allow, "policy"))
+        );
+        assert_eq!(
+            permission_policy("auto", false, "Bash", &json!({"command": "cargo test"}), &cwd),
+            Some((Decision::Allow, "policy"))
+        );
+        assert_eq!(
+            permission_policy("auto", false, "mcp__docs__search", &json!({"q": "rust"}), &cwd),
+            Some((Decision::Allow, "policy"))
+        );
+
+        // Out-of-workspace writes, .git writes, and dangerous commands are denied immediately.
+        assert_eq!(
+            permission_policy("auto", false, "Edit", &json!({"file_path": "../outside.txt"}), &cwd),
+            Some((Decision::Deny, "policy"))
+        );
+        assert_eq!(
+            permission_policy("auto", false, "Write", &json!({"file_path": ".git/config"}), &cwd),
+            Some((Decision::Deny, "policy"))
+        );
+        assert_eq!(
+            permission_policy("auto", false, "Bash", &json!({"command": "sudo rm -rf /tmp/x"}), &cwd),
+            Some((Decision::Deny, "policy"))
+        );
+
+        // Interactive modes still wait for approval when allow_session is false.
+        assert_eq!(permission_policy("edit", false, "Bash", &json!({"command": "ls"}), &cwd), None);
+        assert_eq!(permission_policy("ask", false, "Write", &json!({"file_path": "a.txt"}), &cwd), None);
+        assert_eq!(permission_policy("read_only", false, "Write", &json!({"file_path": "a.txt"}), &cwd), Some((Decision::Deny, "policy")));
+
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }
