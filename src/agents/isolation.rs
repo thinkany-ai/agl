@@ -7,12 +7,16 @@
 //! a hub's new sessions get a home of their own under
 //! `$AGL_HOME/agents/<agent>`, still signed in with the person's login:
 //!
-//! - Codex: `CODEX_HOME=<home>`, with `auth.json` a symbolic link to the
-//!   person's. Codex follows the link when it saves refreshed tokens, so both
-//!   homes keep one login. Codex keeping its login in the keyring
-//!   (`cli_auth_credentials_store`), a custom `model_provider`, or no
-//!   `auth.json` cannot be shared this way: such a session keeps the
-//!   person's home.
+//! - Codex: `CODEX_HOME=<home>`, with `auth.json`, its lock files
+//!   (`auth.lock`, `auth.json.lock`), `mcp-oauth-locks`, `config.toml`,
+//!   `AGENTS.md`, `rules`, `skills`, `plugins`, `.tmp/bundled-marketplaces`,
+//!   `browser`, `computer-use` and `chrome-native-hosts-v2.json` linked back
+//!   to the person's Codex home so login refreshes serialize and bundled
+//!   plugins (browser, computer-use) and user settings keep working, while
+//!   `sessions`, SQLite state and thread writer locks stay isolated. Codex
+//!   keeping its login in the keyring (`cli_auth_credentials_store`), a custom
+//!   `model_provider`, or no `auth.json` cannot be shared this way: such a
+//!   session keeps the person's home.
 //! - Claude Code: `CLAUDE_CONFIG_DIR=<home>`, and
 //!   `CLAUDE_SECURESTORAGE_CONFIG_DIR` naming the person's own config
 //!   directory (empty for the default `~/.claude`), so its credentials are
@@ -35,12 +39,12 @@
 //! it, and several of them replace a symbolically linked credentials file
 //! with a copy when they refresh it.
 //!
-//! The person's settings, instructions, skills and plugins stay in their own
-//! home. A session decides at creation and keeps its home for life, so its
+//! A session decides at creation and keeps its home for life, so its
 //! native conversation can always be resumed; one created to `resume` a
 //! conversation from the person's home stays there.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use super::{AgentDef, Protocol};
 use crate::shellenv;
@@ -158,9 +162,20 @@ pub fn probe_home(def: &AgentDef) -> Option<PathBuf> {
 
 /// The command-line arguments that put an agent in `home`.
 pub fn args(def: &AgentDef, home: &Path) -> Vec<String> {
-    match (isolation(def), def.id.as_str()) {
-        (Some(Isolation::Sessions), "omp") => vec!["--session-dir".into(), home.join("sessions").display().to_string()],
-        (Some(Isolation::Sessions), "antigravity") => {
+    match (isolation(def), def.protocol, def.id.as_str()) {
+        (Some(Isolation::Home), Protocol::Codex, _) => {
+            // Codex accepts bundled plugins only under the active CODEX_HOME;
+            // override the shared config's source path through our `.tmp` link.
+            let bundled = home.join(".tmp").join("bundled-marketplaces").join("openai-bundled");
+            if bundled.is_dir() {
+                if let Ok(value) = serde_json::to_string(&bundled.display().to_string()) {
+                    return vec!["-c".into(), format!("marketplaces.openai-bundled.source={value}")];
+                }
+            }
+            Vec::new()
+        }
+        (Some(Isolation::Sessions), _, "omp") => vec!["--session-dir".into(), home.join("sessions").display().to_string()],
+        (Some(Isolation::Sessions), _, "antigravity") => {
             if let Err(e) = std::fs::create_dir_all(home) {
                 eprintln!("agent home {}: {e}", home.display());
             }
@@ -228,7 +243,7 @@ pub fn env(def: &AgentDef, home: &Path) -> Vec<(String, String)> {
     }
     match def.protocol {
         Protocol::Codex => {
-            if let Err(e) = link_codex_login(&codex_source(), home) {
+            if let Err(e) = prepare_codex_home(&codex_source(), home) {
                 eprintln!("agent home {}: {e}", home.display());
             }
             vec![("CODEX_HOME".into(), home.display().to_string())]
@@ -307,29 +322,131 @@ fn link_kiro_config(source: &Path, home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Serializes preparing the shared Codex isolated home across concurrent spawns.
+static CODEX_PREPARE: Mutex<()> = Mutex::new(());
+
+/// Files and directories from the person's Codex home shared into the isolated
+/// home so plugins (browser, computer-use), skills, rules, user config and MCP
+/// OAuth locks keep working while sessions and SQLite state remain isolated.
+#[cfg(unix)]
+const CODEX_SHARED_ENTRIES: &[&str] = &[
+    "config.toml",
+    "AGENTS.md",
+    "chrome-native-hosts-v2.json",
+    "plugins",
+    "skills",
+    "rules",
+    "browser",
+    "computer-use",
+    "mcp-oauth-locks",
+];
+
+/// Prepares Codex's isolated `home`: links `auth.json` and its lock files,
+/// links the allowlisted config/plugin/runtime entries from `source`, and
+/// links `.tmp/bundled-marketplaces` so bundled plugins resolve under `home`.
+fn prepare_codex_home(source: &Path, home: &Path) -> std::io::Result<()> {
+    let _guard = CODEX_PREPARE.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(home)?;
+    if resolved(source) == resolved(home) {
+        return Ok(());
+    }
+    link_codex_login(source, home)?;
+    #[cfg(unix)]
+    {
+        let has_auth = source.join("auth.json").is_file();
+        for lock in ["auth.lock", "auth.json.lock"] {
+            let target = source.join(lock);
+            if lock == "auth.lock" && has_auth && std::fs::symlink_metadata(&target).is_err() {
+                let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&target);
+            }
+            if std::fs::symlink_metadata(&target).is_ok() {
+                ensure_symlink(&target, &home.join(lock), Replace::NonDir)?;
+            }
+        }
+        for &name in CODEX_SHARED_ENTRIES {
+            let target = source.join(name);
+            if std::fs::symlink_metadata(&target).is_err() {
+                continue;
+            }
+            let replace = match name {
+                "skills" => Replace::DirIf(|d| dir_only_contains(d, &[".system"])),
+                "plugins" => Replace::DirIf(|d| {
+                    dir_only_contains(d, &["cache", ".remote-plugin-install-staging"])
+                        && (!d.join("cache").exists() || dir_only_contains(&d.join("cache"), &["openai-curated-remote"]))
+                }),
+                "mcp-oauth-locks" => Replace::DirIf(|d| dir_only_contains(d, &[])),
+                _ => Replace::SymlinkOnly,
+            };
+            ensure_symlink(&target, &home.join(name), replace)?;
+        }
+        let bundled_src = source.join(".tmp").join("bundled-marketplaces");
+        if bundled_src.is_dir() {
+            let tmp_dir = home.join(".tmp");
+            std::fs::create_dir_all(&tmp_dir)?;
+            ensure_symlink(&bundled_src, &tmp_dir.join("bundled-marketplaces"), Replace::DirIf(|d| dir_only_contains(d, &[])))?;
+        }
+    }
+    Ok(())
+}
+
 /// Points `<home>/auth.json` at the person's, replacing a file Codex may
 /// have left there (the person's login is the one to keep).
 fn link_codex_login(source: &Path, home: &Path) -> std::io::Result<()> {
     let target = source.join("auth.json");
-    let link = home.join("auth.json");
-    if std::fs::read_link(&link).ok().as_deref() == Some(target.as_path()) {
+    if !target.is_file() {
         return Ok(());
-    }
-    match std::fs::symlink_metadata(&link) {
-        Ok(_) => std::fs::remove_file(&link)?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
     }
     #[cfg(unix)]
     {
-        std::os::unix::fs::symlink(&target, &link)
+        ensure_symlink(&target, &home.join("auth.json"), Replace::NonDir)
     }
     #[cfg(not(unix))]
     {
         // Windows needs a privilege for symbolic links: share by copy, which
         // a token refresh on either side outdates.
-        std::fs::copy(&target, &link).map(|_| ())
+        std::fs::copy(&target, home.join("auth.json")).map(|_| ())
     }
+}
+
+#[cfg(unix)]
+enum Replace {
+    /// Only replace an existing symlink pointing elsewhere; keep real files/dirs.
+    SymlinkOnly,
+    /// Replace any existing symlink or regular file (used for auth.json & lock files).
+    NonDir,
+    /// Replace a symlink, or a real directory that matches the predicate (migration).
+    DirIf(fn(&Path) -> bool),
+}
+
+#[cfg(unix)]
+fn ensure_symlink(target: &Path, link: &Path, replace: Replace) -> std::io::Result<()> {
+    if std::fs::read_link(link).ok().as_deref() == Some(target) {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(link) {
+        Ok(meta) if meta.file_type().is_symlink() => std::fs::remove_file(link)?,
+        Ok(meta) if matches!(replace, Replace::NonDir) && !meta.is_dir() => std::fs::remove_file(link)?,
+        Ok(meta) if meta.is_dir() => match replace {
+            Replace::DirIf(ok) if ok(link) => std::fs::remove_dir_all(link)?,
+            _ => return Ok(()),
+        },
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(unix)]
+fn dir_only_contains(dir: &Path, allowed: &[&str]) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.into_iter().all(|entry| {
+        entry.ok().is_some_and(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s == ".DS_Store" || allowed.contains(&s.as_ref())
+        })
+    })
 }
 
 #[cfg(test)]
@@ -437,18 +554,102 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn codex_home_links_the_persons_login() {
-        let src = dir("src");
-        let home = dir("home");
+    fn codex_home_links_login_locks_plugins_and_keeps_sessions_isolated() {
+        let (src, home) = (dir("codex-src"), dir("codex-home"));
         std::fs::write(src.join("auth.json"), "{\"a\":1}").unwrap();
+        std::fs::write(src.join("auth.json.lock"), "").unwrap();
+        std::fs::write(src.join("config.toml"), "model = \"x\"\n").unwrap();
+        std::fs::write(src.join("AGENTS.md"), "rules").unwrap();
+        std::fs::write(src.join("chrome-native-hosts-v2.json"), "{}").unwrap();
+        std::fs::write(src.join("hooks.json"), "{}").unwrap();
+        std::fs::write(src.join("state_5.sqlite"), "db").unwrap();
+        for d in [
+            "plugins/cache/openai-bundled/browser",
+            "skills/custom",
+            "rules",
+            "browser",
+            "computer-use",
+            "mcp-oauth-locks",
+            ".tmp/bundled-marketplaces/openai-bundled",
+            ".tmp/git-temp-123",
+            "sessions/2026",
+            "thread-writer-locks",
+        ] {
+            std::fs::create_dir_all(src.join(d)).unwrap();
+        }
         // A stale file Codex left behind is replaced by the link.
         std::fs::write(home.join("auth.json"), "stale").unwrap();
-        link_codex_login(&src, &home).unwrap();
-        assert_eq!(std::fs::read_link(home.join("auth.json")).unwrap(), src.join("auth.json"));
-        assert_eq!(std::fs::read_to_string(home.join("auth.json")).unwrap(), "{\"a\":1}");
-        // Idempotent.
-        link_codex_login(&src, &home).unwrap();
-        assert_eq!(std::fs::read_link(home.join("auth.json")).unwrap(), src.join("auth.json"));
+        std::fs::write(home.join("auth.lock"), "stale-lock").unwrap();
+
+        prepare_codex_home(&src, &home).unwrap();
+        // Idempotent on repeat.
+        prepare_codex_home(&src, &home).unwrap();
+
+        for name in [
+            "auth.json",
+            "auth.lock",
+            "auth.json.lock",
+            "config.toml",
+            "AGENTS.md",
+            "chrome-native-hosts-v2.json",
+            "plugins",
+            "skills",
+            "rules",
+            "browser",
+            "computer-use",
+            "mcp-oauth-locks",
+        ] {
+            assert_eq!(std::fs::read_link(home.join(name)).unwrap(), src.join(name), "{name}");
+        }
+        assert!(src.join("auth.lock").is_file(), "auth.lock created in source so both sides share one inode");
+        assert_eq!(
+            std::fs::read_link(home.join(".tmp/bundled-marketplaces")).unwrap(),
+            src.join(".tmp/bundled-marketplaces")
+        );
+        assert!(!home.join(".tmp/git-temp-123").exists(), "unrelated .tmp entries stay out");
+        for isolated in ["sessions", "state_5.sqlite", "thread-writer-locks", "hooks.json"] {
+            assert!(!home.join(isolated).exists(), "{isolated} must stay isolated");
+        }
+
+        // Launch args override openai-bundled marketplace source into the isolated home.
+        let codex_args = args(&agent("codex"), &home);
+        let expected_source = serde_json::to_string(&home.join(".tmp/bundled-marketplaces/openai-bundled").display().to_string()).unwrap();
+        assert_eq!(codex_args, vec!["-c".to_string(), format!("marketplaces.openai-bundled.source={expected_source}")]);
+
+        // Same-path call is a safe no-op.
+        prepare_codex_home(&src, &src).unwrap();
+        assert!(std::fs::read_link(src.join("auth.json")).is_err());
+
+        std::fs::remove_dir_all(&src).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_home_migrates_default_seeded_plugins_and_skills_but_keeps_custom_dirs() {
+        let (src, home) = (dir("codex-mig-src"), dir("codex-mig-home"));
+        std::fs::write(src.join("auth.json"), "{}").unwrap();
+        std::fs::create_dir_all(src.join("plugins/cache/openai-bundled/browser")).unwrap();
+        std::fs::create_dir_all(src.join("skills/my-skill")).unwrap();
+        std::fs::create_dir_all(src.join("rules")).unwrap();
+
+        // Pre-existing Codex-seeded default directories from before this fix.
+        std::fs::create_dir_all(home.join("skills/.system")).unwrap();
+        std::fs::create_dir_all(home.join("plugins/.remote-plugin-install-staging")).unwrap();
+        std::fs::create_dir_all(home.join("plugins/cache/openai-curated-remote")).unwrap();
+        // A real directory with user-added content is never clobbered.
+        std::fs::create_dir_all(home.join("rules/my-local-rule")).unwrap();
+
+        prepare_codex_home(&src, &home).unwrap();
+
+        assert_eq!(std::fs::read_link(home.join("skills")).unwrap(), src.join("skills"));
+        assert_eq!(std::fs::read_link(home.join("plugins")).unwrap(), src.join("plugins"));
+        assert!(std::fs::read_link(home.join("rules")).is_err(), "custom directory preserved");
+        assert!(home.join("rules/my-local-rule").is_dir());
+
+        // Without bundled-marketplaces, args() returns empty.
+        assert!(args(&agent("codex"), &home).is_empty());
+
         std::fs::remove_dir_all(&src).unwrap();
         std::fs::remove_dir_all(&home).unwrap();
     }
