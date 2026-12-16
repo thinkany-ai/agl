@@ -31,6 +31,7 @@ use crate::session::{ConfigureParams, CreateParams, Manager, Origin, SessionMeta
 pub struct Daemon {
     pub mgr: Arc<Manager>,
     pub tools: crate::machine::Runtime,
+    pub auth_login: Arc<agents::auth::AuthLoginManager>,
     /// Link status per hub URL.
     pub hub_status: Mutex<std::collections::HashMap<String, String>>,
     /// Bumped whenever the hub configuration changes.
@@ -224,6 +225,7 @@ async fn start_serving(cfg: Config, opts: DaemonOptions, name: &str, explicit_po
     let daemon = Arc::new(Daemon {
         mgr: mgr.clone(),
         tools: crate::machine::Runtime::default(),
+        auth_login: Arc::new(agents::auth::AuthLoginManager::default()),
         hub_status: Mutex::default(),
         reload: tokio::sync::watch::Sender::new(0),
         shutdown: Notify::new(),
@@ -368,6 +370,7 @@ async fn stop(daemon: &Arc<Daemon>, tasks: Vec<tokio::task::JoinHandle<()>>) {
     for t in tasks {
         t.abort();
     }
+    daemon.auth_login.cancel_all();
     daemon.tools.executions.shutdown().await;
     daemon.mgr.shutdown_all().await;
     // Only remove the file if it is still ours.
@@ -661,6 +664,26 @@ async fn dispatch_inner(
         "agents.list" => serde_json::to_value(agents::detect(&mgr.cfg(), params["check_updates"].as_bool().unwrap_or(false)).await)?,
         "agents.models" => {
             agents::list_models_with_options(&mgr.cfg(), str_param(&params, "agent")?, params["force"].as_bool().unwrap_or(false)).await?
+        }
+        "agents.auth.login.start" => {
+            let agent = str_param(&params, "agent")?;
+            let open_browser = params["open_browser"].as_bool().unwrap_or(false);
+            d.auth_login.start(&mgr.cfg(), mgr.clone(), agent, open_browser)?
+        }
+        "agents.auth.login.poll" => {
+            let login_id = str_param(&params, "login_id")?;
+            let after_seq = params["after_seq"].as_u64().unwrap_or(0);
+            let wait_ms = params["wait_ms"].as_u64().unwrap_or(1_500);
+            d.auth_login.poll(login_id, after_seq, wait_ms).await?
+        }
+        "agents.auth.login.submit" => {
+            let login_id = str_param(&params, "login_id")?;
+            let code = str_param(&params, "code")?;
+            d.auth_login.submit(login_id, code)?
+        }
+        "agents.auth.login.cancel" => {
+            let login_id = str_param(&params, "login_id")?;
+            d.auth_login.cancel(login_id)?
         }
         "daemon.status" => {
             let cfg = mgr.cfg();

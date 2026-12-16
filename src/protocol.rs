@@ -113,6 +113,10 @@ pub enum AgentEvent {
         outcome: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// Closed error category when `outcome == "failed"` (e.g.
+        /// `auth_required`, `quota_exceeded`, `model_unavailable`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_code: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Value>,
         /// launch_ms, first_event_ms, first_text_ms, total_ms, warm
@@ -337,6 +341,9 @@ pub struct AgentInfo {
     /// none or unknown (custom agents, older agl).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Managed auth actions supported by agl for this built-in agent (e.g. `login`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_actions: Vec<String>,
 }
 
 /// How an agent is installed, updated or removed. Commands are for the user

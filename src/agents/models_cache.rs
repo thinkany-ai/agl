@@ -104,25 +104,7 @@ pub fn fingerprint_of(bin: &Path, def: &AgentDef) -> ProbeFingerprint {
 /// Errors that indicate missing/invalid credentials rather than a transient
 /// network or timeout failure: stale cache must not mask these.
 pub fn is_auth_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    [
-        "authentication failed",
-        "not logged in",
-        "login required",
-        "please run /login",
-        "cursor-agent login",
-        "invalid api key",
-        "api key is invalid",
-        "credentials or api key are invalid",
-        "unauthorized",
-        "http 401",
-        "status 401",
-        "401 unauthorized",
-        "token expired",
-        "session expired",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
+    super::error_class::is_auth_error(msg)
 }
 
 /// Remove a cached entry (for example when the agent binary is uninstalled).
