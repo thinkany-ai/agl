@@ -179,16 +179,6 @@ impl AuthLoginManager {
             .ok_or_else(|| anyhow!("agent '{agent_id}' is not installed on this computer"))?;
 
         self.prune_expired();
-        {
-            let map = self.sessions.lock().unwrap();
-            if map.values().any(|entry| {
-                let s = entry.state.lock().unwrap();
-                s.agent == agent_id && !s.done
-            }) {
-                bail!("busy: a login for '{agent_id}' is already in progress");
-            }
-        }
-
         let login_id = format!("auth_{}", short_id());
         let (input_tx, input_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
@@ -205,10 +195,16 @@ impl AuthLoginManager {
             notify: Notify::new(),
         });
 
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(login_id.clone(), entry.clone());
+        {
+            let mut map = self.sessions.lock().unwrap();
+            if map.values().any(|existing| {
+                let s = existing.state.lock().unwrap();
+                s.agent == agent_id && !s.done
+            }) {
+                bail!("busy: a login for '{agent_id}' is already in progress");
+            }
+            map.insert(login_id.clone(), entry.clone());
+        }
 
         let agent = agent_id.to_string();
         let cfg_clone = cfg.clone();
@@ -594,25 +590,30 @@ async fn run_login_task(
         }
         WaitOutcome::Exited(status) => {
             write_task.abort();
-            let _ = tokio::time::timeout(Duration::from_secs(2), read_task).await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), read_task).await;
             let ok = status.map(|s| s.success()).unwrap_or(false);
             if ok {
                 let suspended = mgr.suspend_idle_for_agent(&agent);
                 models_cache::remove(&agent);
-                // Best-effort refresh so subsequent `agents.models` answers warm.
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(15),
-                    super::list_models_with_options(&cfg, &agent, true),
-                )
-                .await;
                 crate::daemon_log::info(
                     "auth",
                     format!("login succeeded: id={login_id} agent={agent} suspended_sessions={suspended}"),
                 );
+                // Notify the client immediately; warm the models cache in the background
+                // so the sign-in dialog does not stall for 3-15s waiting on CLI model probing.
                 entry.push(AuthLoginEvent::Result {
                     outcome: "logged_in".into(),
                     reason: None,
                     suspended_sessions: Some(suspended),
+                });
+                let warm_cfg = cfg.clone();
+                let warm_agent = agent.clone();
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(15),
+                        super::list_models_with_options(&warm_cfg, &warm_agent, true),
+                    )
+                    .await;
                 });
             } else {
                 crate::daemon_log::warn("auth", format!("login failed: id={login_id} agent={agent}"));
