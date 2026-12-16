@@ -148,12 +148,19 @@ impl Drop for PrivateFile {
 }
 
 impl ClaudeDriver {
-    pub async fn spawn(bin: &Path, spec: &SpawnSpec, tx: DriverTx) -> Result<Self> {
+    pub(super) async fn spawn(bin: &Path, spec: &SpawnSpec, tx: DriverTx, tracker: &mut super::OpenTracker) -> Result<Self> {
+        let t_prep = std::time::Instant::now();
         let mut cmd = base_command(bin, spec);
         cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
         match spec.access.as_str() {
             "full" => {
                 cmd.arg("--dangerously-skip-permissions");
+                if !has_disallowed_tools_arg(&spec.extra_args) {
+                    cmd.args(["--disallowed-tools", HEADLESS_DISALLOWED_TOOLS]);
+                }
+            }
+            "auto" => {
+                cmd.args(["--permission-mode", "acceptEdits", "--permission-prompt-tool", "stdio"]);
                 if !has_disallowed_tools_arg(&spec.extra_args) {
                     cmd.args(["--disallowed-tools", HEADLESS_DISALLOWED_TOOLS]);
                 }
@@ -203,7 +210,8 @@ impl ClaudeDriver {
         }
         // Last, as separate argv entries (no shell): they can override ours.
         cmd.args(&spec.extra_args);
-        let mut child = cmd.spawn().with_context(|| format!("spawn {}", bin.display()))?;
+        tracker.push("prepare", t_prep.elapsed().as_millis() as u64, true, None);
+        let mut child = tracker.record_sync("spawn", || cmd.spawn().with_context(|| format!("spawn {}", bin.display())))?;
         if let Some(pid) = child.id() {
             track(pid);
         }

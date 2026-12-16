@@ -54,14 +54,14 @@ pub struct AcpDriver {
 fn modes_for(access: &str) -> &'static [&'static str] {
     match access {
         "full" => &["yolo", "bypassPermissions", "bypass", "full-access", "auto"],
-        "edit" => &["autoEdit", "acceptEdits", "auto-edit", "accept-edits", "auto"],
+        "auto" | "edit" => &["autoEdit", "acceptEdits", "auto-edit", "accept-edits", "auto"],
         "read_only" => &["plan", "read-only", "readonly"],
         _ => &["default"],
     }
 }
 
 impl AcpDriver {
-    pub async fn spawn(bin: &Path, spec: &SpawnSpec, tx: DriverTx) -> Result<Self> {
+    pub(super) async fn spawn(bin: &Path, spec: &SpawnSpec, tx: DriverTx, tracker: &mut super::OpenTracker) -> Result<Self> {
         let mut cmd = base_command(bin, spec);
         cmd.args(&spec.def.args);
         if let Some(home) = &spec.agent_home {
@@ -71,7 +71,7 @@ impl AcpDriver {
             cmd.arg("--append-system-prompt").arg(text);
         }
         cmd.args(&spec.extra_args);
-        let mut child = cmd.spawn().with_context(|| format!("spawn {}", bin.display()))?;
+        let mut child = tracker.record_sync("spawn", || cmd.spawn().with_context(|| format!("spawn {}", bin.display())))?;
         if let Some(pid) = child.id() {
             track(pid);
         }
@@ -151,27 +151,30 @@ impl AcpDriver {
             generation: gen,
             name: spec.def.id.clone(),
         };
-        if let Err(e) = d.open(spec).await {
+        if let Err(e) = d.open(spec, tracker).await {
             kill_tree(&mut d.child).await;
             return Err(e);
         }
         Ok(d)
     }
 
-    async fn open(&mut self, spec: &SpawnSpec) -> Result<()> {
-        let init = self
-            .peer
-            .request(
-                "initialize",
-                json!({
-                    "protocolVersion": 1,
-                    "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-                    "clientInfo": {"name": "agl", "version": crate::protocol::VERSION},
-                }),
-                ACK,
-            )
-            .await
-            .with_context(|| format!("{} ACP initialize", self.name))?;
+    async fn open(&mut self, spec: &SpawnSpec, tracker: &mut super::OpenTracker) -> Result<()> {
+        let init = tracker
+            .record("initialize", async {
+                self.peer
+                    .request(
+                        "initialize",
+                        json!({
+                            "protocolVersion": 1,
+                            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
+                            "clientInfo": {"name": "agl", "version": crate::protocol::VERSION},
+                        }),
+                        ACK,
+                    )
+                    .await
+                    .with_context(|| format!("{} ACP initialize", self.name))
+            })
+            .await?;
         let caps = &init["agentCapabilities"];
         let cwd = spec.cwd.display().to_string();
 
@@ -195,13 +198,17 @@ impl AcpDriver {
         if let Some(id) = &spec.resume {
             let params = with_meta(json!({"sessionId": id, "cwd": cwd, "mcpServers": []}));
             // resume does not replay history; load does (and we skip it).
-            let res = if caps["sessionCapabilities"].get("resume").is_some() {
-                self.peer.request("session/resume", params, ACK).await
-            } else if caps["loadSession"].as_bool().unwrap_or(false) {
-                self.peer.request("session/load", params, ACK).await
-            } else {
-                Err(anyhow::anyhow!("agent cannot resume sessions"))
-            };
+            let res = tracker
+                .record("resume", async {
+                    if caps["sessionCapabilities"].get("resume").is_some() {
+                        self.peer.request("session/resume", params, ACK).await
+                    } else if caps["loadSession"].as_bool().unwrap_or(false) {
+                        self.peer.request("session/load", params, ACK).await
+                    } else {
+                        Err(anyhow::anyhow!("agent cannot resume sessions"))
+                    }
+                })
+                .await;
             match res {
                 Ok(r) => {
                     self.session_id = id.clone();
@@ -218,9 +225,16 @@ impl AcpDriver {
         let opened = match opened {
             Some(r) => r,
             None => {
-                let r = self.peer.request("session/new", with_meta(json!({"cwd": cwd, "mcpServers": []})), ACK).await?;
-                let Some(sid) = r["sessionId"].as_str() else { bail!("{} returned no sessionId", self.name) };
-                self.session_id = sid.to_string();
+                let r = tracker
+                    .record("session_new", async {
+                        let r = self.peer.request("session/new", with_meta(json!({"cwd": cwd, "mcpServers": []})), ACK).await?;
+                        if r["sessionId"].as_str().is_none() {
+                            bail!("{} returned no sessionId", self.name);
+                        }
+                        Ok(r)
+                    })
+                    .await?;
+                self.session_id = r["sessionId"].as_str().unwrap().to_string();
                 r
             }
         };
@@ -232,7 +246,14 @@ impl AcpDriver {
             let ids: Vec<&str> = modes.iter().filter_map(|m| m["id"].as_str()).collect();
             if let Some(mode) = modes_for(&spec.access).iter().find(|m| ids.contains(m)) {
                 if opened["modes"]["currentModeId"].as_str() != Some(mode) {
-                    let _ = self.peer.request("session/set_mode", json!({"sessionId": self.session_id, "modeId": mode}), ACK).await;
+                    let _ = tracker
+                        .record("set_mode", async {
+                            self.peer
+                                .request("session/set_mode", json!({"sessionId": self.session_id, "modeId": mode}), ACK)
+                                .await
+                                .map(|_| ())
+                        })
+                        .await;
                 }
             }
         }
@@ -241,7 +262,12 @@ impl AcpDriver {
             let already_set = model.as_deref() == Some(m.as_str());
             model = Some(m.clone());
             if !already_set {
-                set_acp_model(&self.peer, &self.name, &self.session_id, &opened, spec.resume.is_some(), m).await?;
+                tracker
+                    .record(
+                        "set_model",
+                        set_acp_model(&self.peer, &self.name, &self.session_id, &opened, spec.resume.is_some(), m),
+                    )
+                    .await?;
             }
         }
         // Effort -> the agent's thinking-level option, where it has one.
@@ -249,9 +275,15 @@ impl AcpDriver {
             if let Some((config_id, value, already_set)) = thought_level(&opened, e) {
                 if !already_set {
                     let params = json!({"sessionId": self.session_id, "configId": config_id, "value": value});
-                    if let Err(err) = self.peer.request("session/set_config_option", params, ACK).await {
-                        bail!("{} rejected effort `{e}`: {err:#}", self.name);
-                    }
+                    tracker
+                        .record("set_effort", async {
+                            self.peer
+                                .request("session/set_config_option", params, ACK)
+                                .await
+                                .map(|_| ())
+                                .map_err(|err| anyhow::anyhow!("{} rejected effort `{e}`: {err:#}", self.name))
+                        })
+                        .await?;
                 }
             }
         }
