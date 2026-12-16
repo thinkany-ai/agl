@@ -203,6 +203,7 @@ pub fn definitions() -> Vec<(&'static str, String, Value, Vec<&'static str>)> {
                 "x": {"type": "number"}, "y": {"type": "number"},
                 "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
                 "count": {"type": "integer", "minimum": 1, "maximum": 3, "default": 1, "description": "2 for a double click"},
+                "modifiers": {"type": "array", "items": {"type": "string", "enum": ["cmd", "shift", "alt", "ctrl"]}, "description": "Optional held modifiers for Cmd/Shift/Option+Click"},
                 "foreground": fg,
             })),
             vec!["app"],
@@ -258,7 +259,7 @@ pub fn definitions() -> Vec<(&'static str, String, Value, Vec<&'static str>)> {
         ),
         (
             "computer_steps",
-            "Run several actions on one window in order, each one a step {tool, args} with tool computer_click, computer_type, computer_key, computer_scroll, computer_set_value, computer_action or computer_wait and that tool's arguments (without app). Element numbers all come from state_id; steps stop at the first that fails. Returns the state after them, with `steps` (what each did) and `step_error` when one failed.".into(),
+            "Run several actions on one window in order, each one a step {tool, args} with tool computer_click, computer_move, computer_drag, computer_type, computer_key, computer_hotkey, computer_scroll, computer_clipboard, computer_set_value, computer_action or computer_wait and that tool's arguments (without app). Element numbers all come from state_id; steps stop at the first that fails. Returns the state after them, with `steps` (what each did) and `step_error` when one failed.".into(),
             common(json!({
                 "steps": {"type": "array", "minItems": 1, "maxItems": 7, "items": {"type": "object", "properties": {"tool": {"type": "string"}, "args": {"type": "object"}}, "required": ["tool"]}},
             })),
@@ -465,6 +466,64 @@ impl Computer {
             json!({"op": "resolve", "args": {"app": query, "installed": installed}}),
         )
         .await
+    }
+
+    /// `computer.capture_screen {max_edge?, quality?, prev_hash?, app_name?}`:
+    /// captures the main display as a resized JPEG for Live CUA perception.
+    /// Redacts the image when the frontmost app is on the computer-use blocklist.
+    pub async fn capture_screen(&self, cfg: &Config, origin: &Origin, params: &Value) -> Result<Value> {
+        if let Level::Deny(e) = level(cfg, origin, true) {
+            bail!(e);
+        }
+        let app = app_name(cfg, origin, params.get("app_name").and_then(Value::as_str))?;
+        let mut r = self
+            .request(
+                app.as_deref(),
+                json!({
+                    "op": "capture_screen",
+                    "args": {
+                        "max_edge": params.get("max_edge").cloned().unwrap_or(json!(1280)),
+                        "quality": params.get("quality").cloned().unwrap_or(json!(0.72)),
+                        "prev_hash": params.get("prev_hash").cloned().unwrap_or(Value::Null),
+                    },
+                }),
+            )
+            .await?;
+        let front_bundle = r
+            .get("frontmost")
+            .and_then(|f| f.get("bundle_id"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !front_bundle.is_empty() && blocked(cfg, front_bundle) {
+            if let Some(obj) = r.as_object_mut() {
+                obj.remove("image");
+                obj.insert("privacy_masked".into(), json!(true));
+                obj.insert("unchanged".into(), json!(false));
+            }
+        } else if let Some(obj) = r.as_object_mut() {
+            obj.insert("privacy_masked".into(), json!(false));
+        }
+        Ok(r)
+    }
+
+    /// `computer.annotate {mode?: "replace"|"clear", items?: [{rect, label?, color?}], ttl_ms?, app_name?}`:
+    /// displays or clears persistent visual guidance annotations on screen.
+    pub async fn annotate(&self, cfg: &Config, origin: &Origin, params: &Value) -> Result<Value> {
+        if let Level::Deny(e) = level(cfg, origin, true) {
+            bail!(e);
+        }
+        let app = app_name(cfg, origin, params.get("app_name").and_then(Value::as_str))?;
+        self.request(app.as_deref(), json!({"op": "annotate", "args": params})).await
+    }
+
+    /// `computer.guard {action: "arm"|"disarm"|"poll", since_epoch?, app_name?}`:
+    /// arms, disarms, or polls the local physical-override event tap guard.
+    pub async fn guard(&self, cfg: &Config, origin: &Origin, params: &Value) -> Result<Value> {
+        if let Level::Deny(e) = level(cfg, origin, true) {
+            bail!(e);
+        }
+        let app = app_name(cfg, origin, params.get("app_name").and_then(Value::as_str))?;
+        self.request(app.as_deref(), json!({"op": "guard", "args": params})).await
     }
 
     /// Sends each screenshot of `r` the way the caller asked (images.rs).

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use super::ffi::*;
 use super::keys;
@@ -261,6 +262,7 @@ struct CgWindow {
     id: u32,
     pid: i32,
     owner: String,
+    bounds: CGRect,
 }
 
 fn cg_windows() -> Vec<CgWindow> {
@@ -291,6 +293,7 @@ fn cg_windows() -> Vec<CgWindow> {
                     id: number(CFDictionaryGetValue(d, kCGWindowNumber))? as u32,
                     pid: number(CFDictionaryGetValue(d, kCGWindowOwnerPID))? as i32,
                     owner: string(CFDictionaryGetValue(d, kCGWindowOwnerName)).unwrap_or_default(),
+                    bounds,
                 })
             })
             .collect()
@@ -679,6 +682,261 @@ fn resize_jpeg_in_memory(input: &[u8], max_edge: u32, quality: f64) -> Option<(V
     }
 }
 
+/// Returns `{bundle_id, name, pid}` of the currently focused application, if known.
+/// Prefers `AXFocusedApplication` and falls back to the active `NSRunningApplication`
+/// among on-screen windows so transient popovers/animations never drop `frontmost` to null.
+pub fn frontmost_app() -> Option<Value> {
+    if let Some(pid) = focused_pid() {
+        if let Some(app) = running_app(pid) {
+            let bundle_id = app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default();
+            let name = app.localizedName().map(|s| s.to_string()).unwrap_or_else(|| bundle_id.clone());
+            if !bundle_id.is_empty() || !name.is_empty() {
+                return Some(json!({ "bundle_id": bundle_id, "name": name, "pid": pid }));
+            }
+        }
+    }
+    for w in cg_windows() {
+        if let Some(app) = running_app(w.pid) {
+            if app.isActive() {
+                let bundle_id = app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default();
+                let name = app.localizedName().map(|s| s.to_string()).unwrap_or_else(|| bundle_id.clone());
+                if !bundle_id.is_empty() || !name.is_empty() {
+                    return Some(json!({ "bundle_id": bundle_id, "name": name, "pid": w.pid }));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Current macOS cursor location in global logical display points.
+pub fn cursor_location() -> Option<CGPoint> {
+    // SAFETY: CGEventCreate(NULL) returns a +1 dummy event holding the current pointer location.
+    let ev = Cf::owned(unsafe { CGEventCreate(std::ptr::null()) })?;
+    let pt = unsafe { CGEventGetLocation(ev.0) };
+    (pt.x.is_finite() && pt.y.is_finite()).then_some(pt)
+}
+
+/// Returns the display ID containing `cursor`, falling back to `CGMainDisplayID()`.
+fn active_display_id(cursor: Option<CGPoint>) -> u32 {
+    if let Some(pt) = cursor {
+        let mut display_id: u32 = 0;
+        let mut count: u32 = 0;
+        // SAFETY: pure CoreGraphics display lookup.
+        let err = unsafe { CGGetDisplaysWithPoint(pt, 1, &mut display_id, &mut count) };
+        if err == 0 && count >= 1 && display_id != 0 {
+            return display_id;
+        }
+    }
+    // SAFETY: pure CoreGraphics main display query.
+    unsafe { CGMainDisplayID() }
+}
+
+/// Returns the center point of the topmost on-screen normal window owned by `pid`.
+fn frontmost_window_center(pid: i32) -> Option<CGPoint> {
+    cg_windows().into_iter().find(|w| w.pid == pid).map(|w| center(w.bounds))
+}
+
+/// Remembers the last display containing a known frontmost window so transient focus gaps
+/// (e.g. a popover opening) never jump screenshots onto another monitor where the passive cursor sits.
+static LAST_FRONTMOST_DISPLAY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Fast pure-memory capture via `CGDisplayCreateImage` + `CGBitmapContext` scaling + ImageIO JPEG
+/// encoding (~15-25ms, zero subprocess fork, zero `/tmp` disk I/O). Composites a crisp cursor dot
+/// when `cursor` lies within `bounds`. Returns `None` if CoreGraphics returns null so caller can
+/// fall back to `/usr/sbin/screencapture`.
+fn capture_display_in_memory(
+    display_id: u32,
+    bounds: CGRect,
+    cursor: Option<CGPoint>,
+    max_edge: u32,
+    quality: f64,
+) -> Option<(Vec<u8>, u32, u32)> {
+    // SAFETY: all CoreGraphics / CoreFoundation / ImageIO handles are owned via `Cf` and released on drop.
+    unsafe {
+        let raw_img = Cf::owned(CGDisplayCreateImage(display_id))?;
+        let src_w = CGImageGetWidth(raw_img.0);
+        let src_h = CGImageGetHeight(raw_img.0);
+        if src_w == 0 || src_h == 0 {
+            return None;
+        }
+        let long_edge = src_w.max(src_h) as f64;
+        let scale = if long_edge > max_edge as f64 {
+            max_edge as f64 / long_edge
+        } else {
+            1.0
+        };
+        let dst_w = ((src_w as f64 * scale).round() as usize).max(1);
+        let dst_h = ((src_h as f64 * scale).round() as usize).max(1);
+
+        let cs = Cf::owned(CGColorSpaceCreateDeviceRGB())?;
+        let ctx = Cf::owned(CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            dst_w,
+            dst_h,
+            8,
+            dst_w * 4,
+            cs.0,
+            kCGImageAlphaPremultipliedLast,
+        ))?;
+        CGContextSetInterpolationQuality(ctx.0, kCGInterpolationMedium);
+        let rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize { width: dst_w as f64, height: dst_h as f64 },
+        };
+        CGContextDrawImage(ctx.0, rect, raw_img.0);
+
+        if let Some(pt) = cursor {
+            if bounds.size.width > 0.0
+                && bounds.size.height > 0.0
+                && pt.x >= bounds.origin.x
+                && pt.x <= bounds.origin.x + bounds.size.width
+                && pt.y >= bounds.origin.y
+                && pt.y <= bounds.origin.y + bounds.size.height
+            {
+                let cx = ((pt.x - bounds.origin.x) / bounds.size.width) * (dst_w as f64);
+                let cy = (1.0 - (pt.y - bounds.origin.y) / bounds.size.height) * (dst_h as f64);
+                let r_outer = 5.5;
+                let r_inner = 3.0;
+                CGContextSetRGBStrokeColor(ctx.0, 1.0, 1.0, 1.0, 0.95);
+                CGContextSetLineWidth(ctx.0, 2.0);
+                CGContextStrokeEllipseInRect(
+                    ctx.0,
+                    CGRect {
+                        origin: CGPoint { x: cx - r_outer, y: cy - r_outer },
+                        size: CGSize { width: r_outer * 2.0, height: r_outer * 2.0 },
+                    },
+                );
+                CGContextSetRGBFillColor(ctx.0, 0.08, 0.08, 0.08, 0.92);
+                CGContextFillEllipseInRect(
+                    ctx.0,
+                    CGRect {
+                        origin: CGPoint { x: cx - r_inner, y: cy - r_inner },
+                        size: CGSize { width: r_inner * 2.0, height: r_inner * 2.0 },
+                    },
+                );
+            }
+        }
+
+        let scaled_img = Cf::owned(CGBitmapContextCreateImage(ctx.0))?;
+        let out_data = Cf::owned(CFDataCreateMutable(std::ptr::null(), 0))?;
+        let uti = Cf::str("public.jpeg");
+        let dst = Cf::owned(CGImageDestinationCreateWithData(out_data.0, uti.0, 1, std::ptr::null()))?;
+        let q = Cf::f64(quality);
+        let enc_opts = Cf::dict(&[(kCGImageDestinationLossyCompressionQuality, q.0)]);
+        CGImageDestinationAddImage(dst.0, scaled_img.0, enc_opts.0);
+        if !CGImageDestinationFinalize(dst.0) {
+            return None;
+        }
+        let len = CFDataGetLength(out_data.0);
+        let ptr = CFDataGetBytePtr(out_data.0);
+        if len <= 0 || ptr.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(ptr, len as usize).to_vec();
+        Some((bytes, dst_w as u32, dst_h as u32))
+    }
+}
+
+/// Captures the display containing the frontmost app's active window (falling back to the last
+/// known frontmost display, then the cursor's display) as an in-memory JPEG no longer than
+/// `max_edge` px (falling back to `/usr/sbin/screencapture` only if CoreGraphics returns null).
+/// If `prev_hash` matches the SHA-256 of the resized JPEG, returns `unchanged: true`
+/// with no image bytes so callers skip redundant cloud transfers when the screen is idle.
+pub fn capture_screen(max_edge: u32, quality: f64, prev_hash: Option<&str>) -> Result<Value> {
+    if !screen_recording(false) {
+        bail!("permission_missing: screen_recording. Grant Screen Recording in System Settings → Privacy & Security.");
+    }
+    let front = frontmost_app();
+    let cursor = cursor_location();
+    let front_pt = front
+        .as_ref()
+        .and_then(|f| f["pid"].as_i64())
+        .and_then(|pid| frontmost_window_center(pid as i32));
+    // Prefer the frontmost app's display so multi-monitor open_app captures the target app
+    // even when the user's cursor stayed on another monitor. When frontmost window is transiently
+    // absent (e.g. popover focus handoff), keep the last valid display instead of jumping screens.
+    let display_id = if let Some(pt) = front_pt {
+        let id = active_display_id(Some(pt));
+        LAST_FRONTMOST_DISPLAY.store(id, std::sync::atomic::Ordering::Relaxed);
+        id
+    } else {
+        let last = LAST_FRONTMOST_DISPLAY.load(std::sync::atomic::Ordering::Relaxed);
+        if last != 0 {
+            last
+        } else {
+            active_display_id(cursor)
+        }
+    };
+    // SAFETY: pure CoreGraphics display bounds query.
+    let bounds = unsafe { CGDisplayBounds(display_id) };
+    let edge = max_edge.clamp(512, 1920);
+    let q = quality.clamp(0.4, 0.92);
+
+    let (bytes, w, h) = if let Some(in_mem) = capture_display_in_memory(display_id, bounds, cursor, edge, q) {
+        in_mem
+    } else {
+        let dir = std::env::temp_dir().join(format!("agl-scr-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir)?;
+        let fallback_res = (|| {
+            let raw = dir.join("screen.jpg");
+            let rect_arg = format!(
+                "{},{},{},{}",
+                bounds.origin.x.round() as i64,
+                bounds.origin.y.round() as i64,
+                bounds.size.width.round() as i64,
+                bounds.size.height.round() as i64,
+            );
+            let st = std::process::Command::new("/usr/sbin/screencapture")
+                .args(["-x", "-C", "-R", &rect_arg, "-t", "jpg"])
+                .arg(&raw)
+                .output()
+                .context("screencapture")?;
+            if !raw.is_file() {
+                bail!("screencapture failed: {}", String::from_utf8_lossy(&st.stderr).trim());
+            }
+            let raw_bytes = std::fs::read(&raw)?;
+            let (rw, rh) = jpeg_size(&raw_bytes).context("unreadable screenshot")?;
+            let out_tuple = if rw.max(rh) <= edge {
+                (raw_bytes, rw, rh)
+            } else if let Some(resized) = resize_jpeg_in_memory(&raw_bytes, edge, q) {
+                resized
+            } else {
+                (raw_bytes, rw, rh)
+            };
+            Ok(out_tuple)
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        fallback_res?
+    };
+
+    let hash = format!("{:x}", Sha256::digest(&bytes));
+    let unchanged = prev_hash.is_some_and(|p| p == hash);
+    let mut out = json!({
+        "hash": hash,
+        "unchanged": unchanged,
+        "width": w,
+        "height": h,
+        "display": {
+            "id": display_id,
+            "x": bounds.origin.x,
+            "y": bounds.origin.y,
+            "width": bounds.size.width,
+            "height": bounds.size.height,
+        },
+        "cursor": cursor.map(|c| json!({ "x": c.x.round(), "y": c.y.round() })),
+        "frontmost": front,
+    });
+    if !unchanged {
+        out["image"] = json!({
+            "mime_type": "image/jpeg",
+            "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            "bytes": bytes.len(),
+        });
+    }
+    Ok(out)
+}
+
 /// Captures window `id` as a JPEG no longer than MAX_IMAGE_EDGE.
 fn capture(id: u32) -> Result<(Vec<u8>, u32, u32)> {
     let dir = std::env::temp_dir().join(format!("agl-cu-{}", uuid::Uuid::new_v4().simple()));
@@ -826,7 +1084,7 @@ impl States {
         Ok((&e.el, e.rect))
     }
 
-    /// A model point (screenshot pixels) as a screen point.
+    /// A model point (window screenshot pixels) as a screen point.
     fn to_screen(&self, t: &Target, x: f64, y: f64) -> Result<CGPoint> {
         let s = self.state(t).ok_or_else(|| anyhow!("no screenshot of this app yet; call computer_get_state first"))?;
         let (Some(r), Some(scale)) = (s.win_rect, s.scale) else { bail!("coordinates need a screenshot; call computer_get_state with screenshot: true") };
@@ -836,6 +1094,14 @@ impl States {
             bail!("({x:.0}, {y:.0}) is outside the window's screenshot");
         }
         Ok(CGPoint { x: r.origin.x + dx, y: r.origin.y + dy })
+    }
+
+    /// A screen-space point already mapped to macOS logical display points (used by Live CUA full-screen fallback).
+    fn screen_point(x: f64, y: f64) -> Result<CGPoint> {
+        if !x.is_finite() || !y.is_finite() {
+            bail!("screen coordinates must be finite numbers");
+        }
+        Ok(CGPoint { x, y })
     }
 
     fn window(&self, t: &Target) -> Option<Cf> {
@@ -850,48 +1116,78 @@ fn center(r: CGRect) -> CGPoint {
 }
 
 fn source() -> Cf {
-    // SAFETY: +1 event source.
-    Cf(unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) })
+    // SAFETY: +1 event source, tagged so override_guard skips our synthetic events.
+    let s = Cf(unsafe { CGEventSourceCreate(kCGEventSourceStateHIDSystemState) });
+    if !s.0.is_null() {
+        unsafe { CGEventSourceSetUserData(s.0, AGL_OWN_EVENT_USER_DATA) };
+    }
+    s
 }
 
 /// When this helper last posted an event to the real input stream: the
 /// person's idle time counts those too.
 static OWN_INPUT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 
+/// Records an expected helper/PTT input event so `wait_for_person` ignores it.
+pub(crate) fn mark_own_input() {
+    *OWN_INPUT.lock().unwrap() = Some(Instant::now());
+}
+
 /// The quiet a foreground action waits for, and how long it waits.
 const PERSON_QUIET: f64 = 1.5;
 const PERSON_WAIT: Duration = Duration::from_secs(6);
+/// Shorter, click/key-only quiet period while Live CUA `override_guard` is armed
+/// (passive pointer hover / trackpad rest must never stall Live actions for 6s).
+const LIVE_PERSON_QUIET: f64 = 0.45;
+const LIVE_PERSON_WAIT: Duration = Duration::from_secs(2);
 
 /// Before an action that takes the real pointer, keyboard or front window:
 /// waits until the person has not touched the keyboard, mouse or trackpad
 /// for PERSON_QUIET seconds (this helper's own events aside), up to
 /// PERSON_WAIT. `stopped` ends the wait when the person presses Stop.
 pub fn wait_for_person(stopped: &dyn Fn() -> bool) -> Result<()> {
-    let deadline = Instant::now() + PERSON_WAIT;
+    let live_mode = super::override_guard::is_armed();
+    let quiet = if live_mode { LIVE_PERSON_QUIET } else { PERSON_QUIET };
+    let max_wait = if live_mode { LIVE_PERSON_WAIT } else { PERSON_WAIT };
+    let deadline = Instant::now() + max_wait;
     loop {
         if stopped() {
             bail!("stopped_by_user: the person pressed Stop on their screen");
         }
-        // SAFETY: a read of the window server's input clock.
-        let idle = unsafe { CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType) };
+        // SAFETY: pure reads of the window server's input clock.
+        let idle = unsafe {
+            if live_mode {
+                let d_l = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventLeftMouseDown);
+                let d_r = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventRightMouseDown);
+                let d_k = CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGEventKeyDown);
+                d_l.min(d_r).min(d_k)
+            } else {
+                CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateHIDSystemState, kCGAnyInputEventType)
+            }
+        };
         let own = OWN_INPUT.lock().unwrap().map(|t| t.elapsed().as_secs_f64());
-        if person_quiet(idle, own) {
+        if person_quiet_with_threshold(idle, own, quiet) {
             return Ok(());
         }
         if Instant::now() >= deadline {
             bail!(
-                "person_active: the person is using this Mac (keyboard or mouse within the last {PERSON_QUIET}s, for {}s); a foreground action would take their pointer and keyboard, so nothing was done. Do it in the background, try again later, or ask them",
-                PERSON_WAIT.as_secs()
+                "person_active: the person is using this Mac (keyboard or mouse within the last {quiet}s, for {}s); a foreground action would take their pointer and keyboard, so nothing was done. Do it in the background, try again later, or ask them",
+                max_wait.as_secs()
             );
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(if live_mode { 80 } else { 200 }));
     }
 }
 
 /// `idle`: seconds since the last input; `own`: since this helper's last
 /// posted event. The last input was ours when both name the same moment.
+fn person_quiet_with_threshold(idle: f64, own: Option<f64>, threshold: f64) -> bool {
+    idle >= threshold || own.is_some_and(|o| (o - idle).abs() < 0.3)
+}
+
+#[cfg(test)]
 fn person_quiet(idle: f64, own: Option<f64>) -> bool {
-    idle >= PERSON_QUIET || own.is_some_and(|o| (o - idle).abs() < 0.3)
+    person_quiet_with_threshold(idle, own, PERSON_QUIET)
 }
 
 /// Set when a foreground event was held back because the target app was no
@@ -1013,6 +1309,7 @@ fn post(ev: &Cf, pid: i32, foreground: bool) {
                 return;
             }
             *OWN_INPUT.lock().unwrap() = Some(Instant::now());
+            super::override_guard::notify_own_pointer_action();
             CGEventPost(kCGHIDEventTap, ev.0)
         } else {
             CGEventPostToPid(pid, ev.0)
@@ -1055,7 +1352,58 @@ fn activate(t: &Target, win: Option<&Cf>) {
     }
 }
 
-fn mouse_click(pid: i32, at: CGPoint, button: &str, count: u32, foreground: bool) -> Result<()> {
+fn parse_click_modifiers(args: &Value) -> Result<u64> {
+    let Some(raw) = args.get("modifiers") else {
+        return Ok(0);
+    };
+    let tokens: Vec<String> = match raw {
+        Value::Null => Vec::new(),
+        Value::String(s) => s
+            .split(|c: char| c == '+' || c == ',' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect(),
+        Value::Array(arr) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .collect(),
+        _ => bail!("`modifiers` must be a string or array of modifier names (cmd, shift, alt, ctrl)"),
+    };
+    let mut flags: u64 = 0;
+    for tok in tokens {
+        match tok.as_str() {
+            "cmd" | "command" | "meta" | "super" => flags |= keys::FLAG_CMD,
+            "shift" => flags |= keys::FLAG_SHIFT,
+            "alt" | "option" | "opt" => flags |= keys::FLAG_ALT,
+            "ctrl" | "control" => flags |= keys::FLAG_CONTROL,
+            other => bail!("unsupported click modifier `{other}`; use cmd, shift, alt, or ctrl"),
+        }
+    }
+    Ok(flags)
+}
+
+fn modifier_keycodes_for_flags(flags: u64) -> Vec<u16> {
+    let mut codes = Vec::new();
+    if flags & keys::FLAG_CMD != 0 {
+        codes.push(55);
+    }
+    if flags & keys::FLAG_SHIFT != 0 {
+        codes.push(56);
+    }
+    if flags & keys::FLAG_ALT != 0 {
+        codes.push(58);
+    }
+    if flags & keys::FLAG_CONTROL != 0 {
+        codes.push(59);
+    }
+    codes
+}
+
+fn mouse_click(pid: i32, at: CGPoint, button: &str, count: u32, mod_flags: u64, foreground: bool) -> Result<()> {
     let (down, up, b) = match button {
         "left" => (kCGEventLeftMouseDown, kCGEventLeftMouseUp, 0),
         "right" => (kCGEventRightMouseDown, kCGEventRightMouseUp, 1),
@@ -1070,41 +1418,260 @@ fn mouse_click(pid: i32, at: CGPoint, button: &str, count: u32, foreground: bool
         post(&mv, pid, true);
         std::thread::sleep(Duration::from_millis(30));
     }
+    let held_mods = if foreground && mod_flags != 0 {
+        modifier_keycodes_for_flags(mod_flags)
+    } else {
+        Vec::new()
+    };
+    if !held_mods.is_empty() {
+        // SAFETY: +1 modifier keydown events paired with guaranteed release below.
+        unsafe {
+            for &code in &held_mods {
+                let kd = Cf(CGEventCreateKeyboardEvent(src.0, code, true));
+                if !kd.0.is_null() {
+                    CGEventSetFlags(kd.0, mod_flags);
+                    post(&kd, pid, true);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     for i in 1..=count.clamp(1, 3) {
         // SAFETY: +1 events, posted then released.
         unsafe {
             let d = Cf(CGEventCreateMouseEvent(src.0, down, at, b));
+            CGEventSetFlags(d.0, mod_flags);
             CGEventSetIntegerValueField(d.0, kCGMouseEventClickState, i as i64);
             post(&d, pid, foreground);
             std::thread::sleep(Duration::from_millis(20));
             let u = Cf(CGEventCreateMouseEvent(src.0, up, at, b));
+            CGEventSetFlags(u.0, mod_flags);
             CGEventSetIntegerValueField(u.0, kCGMouseEventClickState, i as i64);
             post(&u, pid, foreground);
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+    if !held_mods.is_empty() {
+        // SAFETY: release every modifier we pressed above so no stuck keys remain.
+        unsafe {
+            for &code in held_mods.iter().rev() {
+                let ku = Cf(CGEventCreateKeyboardEvent(src.0, code, false));
+                if !ku.0.is_null() {
+                    CGEventSetFlags(ku.0, 0);
+                    post(&ku, pid, true);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn mouse_move(pid: i32, at: CGPoint) -> Result<()> {
+    own_point(pid, at)?;
+    let src = source();
+    // SAFETY: +1 mouse-moved event posted to foreground pointer for hover UI reveals.
+    let mv = Cf(unsafe { CGEventCreateMouseEvent(src.0, kCGEventMouseMoved, at, 0) });
+    post(&mv, pid, true);
+    // Give hover menus, message action bars, and tooltips time to mount before snapshot.
+    std::thread::sleep(Duration::from_millis(120));
     Ok(())
 }
 
 fn type_keys(pid: i32, text: &str, foreground: bool) {
     let src = source();
     let mut buf = [0u16; 2];
-    // Send one Unicode scalar per key event: Chromium/CEF/Electron apps drop
-    // multi-character `CGEventKeyboardSetUnicodeString` chunks, and iterating
-    // `chars()` also avoids splitting UTF-16 surrogate pairs.
+    // Send one Unicode scalar per key event with explicit zero modifier flags so
+    // a preceding shortcut (e.g. Cmd+A) never leaks modifiers into typed text.
     for ch in text.chars() {
         let units = ch.encode_utf16(&mut buf);
         // SAFETY: +1 events; `units` outlives the calls.
         unsafe {
             let d = Cf(CGEventCreateKeyboardEvent(src.0, 0, true));
+            CGEventSetFlags(d.0, 0);
             CGEventKeyboardSetUnicodeString(d.0, units.len(), units.as_ptr());
             post(&d, pid, foreground);
             let u = Cf(CGEventCreateKeyboardEvent(src.0, 0, false));
+            CGEventSetFlags(u.0, 0);
             CGEventKeyboardSetUnicodeString(u.0, units.len(), units.as_ptr());
             post(&u, pid, foreground);
         }
-        std::thread::sleep(Duration::from_millis(8));
+        std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn read_clipboard_bytes() -> Option<Vec<u8>> {
+    std::process::Command::new("/usr/bin/pbpaste")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| o.stdout)
+}
+
+fn write_clipboard_bytes(bytes: &[u8]) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let Ok(mut child) = Command::new("/usr/bin/pbcopy")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(bytes).is_err() {
+            return false;
+        }
+    }
+    child.wait().is_ok_and(|s| s.success())
+}
+
+/// Reliably inserts non-ASCII text (e.g. Chinese/CJK) into Electron/CEF/web inputs
+/// (such as Feishu search boxes) by temporarily pasting via the macOS pasteboard
+/// and restoring the previous clipboard text afterwards.
+fn paste_text_foreground(pid: i32, text: &str) -> bool {
+    let prev = read_clipboard_bytes();
+
+    if !write_clipboard_bytes(text.as_bytes()) {
+        return false;
+    }
+    std::thread::sleep(Duration::from_millis(25));
+    let pasted = if let Ok(combos) = keys::parse("cmd+v") {
+        for c in &combos {
+            press_combo(pid, c, true);
+        }
+        true
+    } else {
+        false
+    };
+    if pasted {
+        // Give Chromium/Electron apps time to read the pasteboard before restoring it.
+        std::thread::sleep(Duration::from_millis(90));
+    }
+    if let Some(old_bytes) = prev {
+        let _ = write_clipboard_bytes(&old_bytes);
+    }
+    pasted
+}
+
+/// Releases any potentially held modifier keys (Cmd/Shift/Option/Control) and mouse buttons
+/// so an aborted or interrupted action batch never leaves stuck keys on the user's Mac
+/// (matching Skydive's `release` safety primitive).
+pub fn release_all_inputs() {
+    let src = source();
+    // Left/Right Cmd (55, 54), Shift (56, 60), Option (58, 61), Control (59, 62).
+    const MOD_KEYCODES: [u16; 8] = [55, 54, 56, 60, 58, 61, 59, 62];
+    super::override_guard::notify_own_pointer_action();
+    // SAFETY: +1 synthetic release events posted to HID tap with zero flags and our source tag.
+    unsafe {
+        for code in MOD_KEYCODES {
+            let up = Cf(CGEventCreateKeyboardEvent(src.0, code, false));
+            if !up.0.is_null() {
+                CGEventSetFlags(up.0, 0);
+                CGEventPost(kCGHIDEventTap, up.0);
+            }
+        }
+        if let Some(pt) = cursor_location() {
+            for (ty, btn) in [
+                (kCGEventLeftMouseUp, 0u32),
+                (kCGEventRightMouseUp, 1u32),
+            ] {
+                let up = Cf(CGEventCreateMouseEvent(src.0, ty, pt, btn));
+                if !up.0.is_null() {
+                    CGEventSetFlags(up.0, 0);
+                    CGEventPost(kCGHIDEventTap, up.0);
+                }
+            }
+        }
+    }
+}
+
+/// Maps a logical macOS symbolic hotkey name (matching Skydive's `SymbolicHotKey`) to
+/// `(AppleSymbolicHotKeys ID, default virtual keycode, default CGEventFlags)`.
+fn symbolic_hotkey_spec(name: &str) -> Option<(u32, u16, u64)> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "focus_menu_bar" | "focusmenubar" => Some((7, 120, keys::FLAG_CONTROL)),
+        "focus_dock" | "focusdock" => Some((8, 99, keys::FLAG_CONTROL)),
+        "focus_toolbar" | "focustoolbar" => Some((10, 96, keys::FLAG_CONTROL)),
+        "focus_floating_window" | "focusfloatingwindow" => Some((11, 97, keys::FLAG_CONTROL)),
+        "focus_next_window" | "focusnextwindow" | "move_focus_to_next_window" => Some((27, 50, keys::FLAG_CMD)),
+        "screenshot_to_clipboard" | "screenshottoclipboard" => {
+            Some((29, 20, keys::FLAG_CMD | keys::FLAG_CONTROL | keys::FLAG_SHIFT))
+        }
+        "screenshot_region_to_clipboard" | "screenshotregiontoclipboard" => {
+            Some((31, 21, keys::FLAG_CMD | keys::FLAG_CONTROL | keys::FLAG_SHIFT))
+        }
+        "mission_control" | "missioncontrol" => Some((32, 126, keys::FLAG_CONTROL)),
+        "application_windows" | "applicationwindows" => Some((33, 125, keys::FLAG_CONTROL)),
+        "show_desktop" | "showdesktop" => Some((36, 103, 0)), // F11
+        "previous_input_source" | "previousinputsource" => Some((60, 49, keys::FLAG_CONTROL)),
+        "next_input_source" | "nextinputsource" => Some((61, 49, keys::FLAG_CONTROL | keys::FLAG_ALT)),
+        "spotlight" => Some((64, 49, keys::FLAG_CMD)),
+        "space_left" | "spaceleft" => Some((79, 123, keys::FLAG_CONTROL)),
+        "space_right" | "spaceright" => Some((81, 124, keys::FLAG_CONTROL)),
+        _ => None,
+    }
+}
+
+/// Extracts the user's real configured `(keycode, CGEventFlags)` for `hotkey_id` from
+/// `com.apple.symbolichotkeys.plist` JSON, returning `None` if absent or disabled.
+fn parse_symbolic_hotkey_plist(plist: &Value, hotkey_id: u32) -> Option<keys::Combo> {
+    let entry = plist.get("AppleSymbolicHotKeys")?.get(&hotkey_id.to_string())?;
+    if entry.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    let params = entry.get("value")?.get("parameters")?.as_array()?;
+    let keycode = params.get(1)?.as_u64()?;
+    let carbon_mods = params.get(2)?.as_u64()?;
+    if keycode > 0xFFFF {
+        return None;
+    }
+    let mut flags: u64 = 0;
+    if carbon_mods & (1 << 17) != 0 {
+        flags |= keys::FLAG_SHIFT;
+    }
+    if carbon_mods & (1 << 18) != 0 {
+        flags |= keys::FLAG_CONTROL;
+    }
+    if carbon_mods & (1 << 19) != 0 {
+        flags |= keys::FLAG_ALT;
+    }
+    if carbon_mods & (1 << 20) != 0 {
+        flags |= keys::FLAG_CMD;
+    }
+    Some(keys::Combo { code: keycode as u16, flags, ch: None })
+}
+
+fn lookup_symbolic_hotkey(name: &str) -> Result<keys::Combo> {
+    let (id, def_code, def_flags) = symbolic_hotkey_spec(name).ok_or_else(|| {
+        anyhow!("unsupported symbolic hotkey `{name}`; use one of focus_next_window, focus_menu_bar, focus_dock, focus_toolbar, focus_floating_window, screenshot_to_clipboard, screenshot_region_to_clipboard, mission_control, application_windows, show_desktop, previous_input_source, next_input_source, spotlight, space_left, space_right")
+    })?;
+    if let Some(home) = std::env::var_os("HOME") {
+        let plist_path = std::path::PathBuf::from(home).join("Library/Preferences/com.apple.symbolichotkeys.plist");
+        if plist_path.exists() {
+            if let Ok(out) = std::process::Command::new("/usr/bin/plutil")
+                .args(["-convert", "json", "-o", "-"])
+                .arg(&plist_path)
+                .output()
+            {
+                if out.status.success() {
+                    if let Ok(parsed) = serde_json::from_slice::<Value>(&out.stdout) {
+                        if let Some(combo) = parse_symbolic_hotkey_plist(&parsed, id) {
+                            return Ok(combo);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(keys::Combo { code: def_code, flags: def_flags, ch: None })
+}
+
+pub fn run_symbolic_hotkey(name: &str) -> Result<String> {
+    let combo = lookup_symbolic_hotkey(name)?;
+    press_combo(0, &combo, true);
+    Ok(format!("triggered symbolic hotkey `{name}`"))
 }
 
 fn press_combo(pid: i32, combo: &keys::Combo, foreground: bool) {
@@ -1145,8 +1712,9 @@ fn scroll_at(pid: i32, at: CGPoint, direction: &str, amount: i32, foreground: bo
 }
 
 fn drag(pid: i32, from: CGPoint, to: CGPoint) -> Result<()> {
+    // Only validate `from` belongs to the target window: moving or resizing a window by dragging
+    // its title bar or edge necessarily ends at a destination coordinate outside its old bounds.
     own_point(pid, from)?;
-    own_point(pid, to)?;
     let src = source();
     // SAFETY: +1 events, posted then released.
     unsafe {
@@ -1155,6 +1723,7 @@ fn drag(pid: i32, from: CGPoint, to: CGPoint) -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
         let d = Cf(CGEventCreateMouseEvent(src.0, kCGEventLeftMouseDown, from, 0));
         post(&d, pid, true);
+        std::thread::sleep(Duration::from_millis(40));
         for i in 1..=12 {
             let f = i as f64 / 12.0;
             let p = CGPoint { x: from.x + (to.x - from.x) * f, y: from.y + (to.y - from.y) * f };
@@ -1277,7 +1846,7 @@ fn flag(args: &Value, k: &str) -> bool {
     args.get(k).and_then(Value::as_bool).unwrap_or(false)
 }
 
-/// Where a tool acts: an element of the latest state, or a screenshot point.
+/// Where a tool acts: an element of the latest state, a screen-space logical point, or a window screenshot point.
 fn locate(states: &States, t: &Target, args: &Value) -> Result<(Option<Cf>, CGPoint)> {
     match (args.get("element").and_then(Value::as_u64), num(args, "x"), num(args, "y")) {
         (Some(n), None, None) => {
@@ -1285,7 +1854,13 @@ fn locate(states: &States, t: &Target, args: &Value) -> Result<(Option<Cf>, CGPo
             let r = rect.or_else(|| frame(el)).ok_or_else(|| anyhow!("element {n} has no position"))?;
             Ok((Some(el.clone()), center(r)))
         }
-        (None, Some(x), Some(y)) => Ok((None, states.to_screen(t, x, y)?)),
+        (None, Some(x), Some(y)) => {
+            if args.get("coord_space").and_then(Value::as_str) == Some("screen") {
+                Ok((None, States::screen_point(x, y)?))
+            } else {
+                Ok((None, states.to_screen(t, x, y)?))
+            }
+        }
         _ => bail!("pass either `element` or both `x` and `y`"),
     }
 }
@@ -1318,10 +1893,14 @@ pub fn target_rect(states: &States, t: &Target, tool: &str, args: &Value) -> Opt
             return rect.or_else(|| frame(el));
         }
         let (x, y) = (num(v, "x")?, num(v, "y")?);
-        states.to_screen(t, x, y).ok().map(point_rect)
+        if v.get("coord_space").and_then(Value::as_str) == Some("screen") {
+            States::screen_point(x, y).ok().map(point_rect)
+        } else {
+            states.to_screen(t, x, y).ok().map(point_rect)
+        }
     };
     match tool {
-        "computer_click" | "computer_type" | "computer_scroll" | "computer_set_value" | "computer_action" => of(args),
+        "computer_click" | "computer_move" | "computer_type" | "computer_scroll" | "computer_set_value" | "computer_action" => of(args),
         "computer_drag" => args.get("from").and_then(of),
         _ => None,
     }
@@ -1366,8 +1945,9 @@ fn act_inner(states: &mut States, t: &Target, tool: &str, args: &Value, before_f
                 .or_else(|| args.get("clicks"))
                 .and_then(Value::as_u64)
                 .unwrap_or_else(|| if flag(args, "double") { 2 } else { 1 }) as u32;
+            let mod_flags = parse_click_modifiers(args)?;
             let (el, at) = locate(states, t, args)?;
-            if !fg {
+            if !fg && mod_flags == 0 {
                 if let Some(el) = &el {
                     if let Some(done) = press(el, button, count)? {
                         return Ok(done);
@@ -1385,19 +1965,28 @@ fn act_inner(states: &mut States, t: &Target, tool: &str, args: &Value, before_f
                     }
                 }
             }
-            if fg {
+            let effective_fg = fg || mod_flags != 0;
+            if effective_fg {
                 before_foreground()?;
                 activate(t, win.as_ref());
             }
-            mouse_click(pid, at, button, count, fg)?;
+            mouse_click(pid, at, button, count, mod_flags, effective_fg)?;
             Ok(format!(
-                "{} {button} click{} at ({:.0}, {:.0}) screen points{}",
-                if fg { "foreground" } else { "background" },
+                "{} {button} click{}{} at ({:.0}, {:.0}) screen points{}",
+                if effective_fg { "foreground" } else { "background" },
                 if count > 1 { format!(" x{count}") } else { String::new() },
+                if mod_flags != 0 { " with modifiers" } else { "" },
                 at.x,
                 at.y,
-                if fg { "" } else { "; if nothing changed, retry with foreground: true" }
+                if effective_fg { "" } else { "; if nothing changed, retry with foreground: true" }
             ))
+        }
+        "computer_move" => {
+            let (_, at) = locate(states, t, args)?;
+            before_foreground()?;
+            activate(t, win.as_ref());
+            mouse_move(pid, at)?;
+            Ok(format!("hovered at ({:.0}, {:.0}) screen points", at.x, at.y))
         }
         "computer_type" => {
             let text = args.get("text").and_then(Value::as_str).ok_or_else(|| anyhow!("`text` is required"))?;
@@ -1461,20 +2050,18 @@ fn act_inner(states: &mut States, t: &Target, tool: &str, args: &Value, before_f
 
             // Focus target element *after* activating the window so foreground
             // activation doesn't revert first-responder focus (e.g. split panes).
-            // Fall back to clicking the element center if AXFocused fails or didn't stick.
+            // In foreground mode, ALWAYS physically click the element rect when known
+            // (matching Skydive): Electron/CEF search boxes often report AXFocused=true
+            // on a wrapper container while the inner <input> has no caret yet.
             if let Some((el, rect)) = &elem_target {
                 let e = set_attr(el, "AXFocused", unsafe { kCFBooleanTrue });
                 if e == kAXErrorInvalidUIElement {
                     return Err(ax_err(e));
                 }
-                let focused_ok = e == kAXErrorSuccess
-                    && (attr(el, "AXFocused").and_then(|v| boolean(v.0)) == Some(true)
-                        || attr(&app_element(pid), "AXFocusedUIElement")
-                            .is_some_and(|f| unsafe { CFEqual(f.0, el.0) } != 0));
-                if fg && !focused_ok {
+                if fg {
                     if let Some(r) = rect {
-                        mouse_click(pid, center(*r), "left", 1, true)?;
-                        std::thread::sleep(Duration::from_millis(30));
+                        mouse_click(pid, center(*r), "left", 1, 0, true)?;
+                        std::thread::sleep(Duration::from_millis(45));
                     }
                 }
             }
@@ -1486,17 +2073,28 @@ fn act_inner(states: &mut States, t: &Target, tool: &str, args: &Value, before_f
                             press_combo(pid, c, false);
                         }
                     }
-                } else if let Ok(combos) = keys::parse("cmd+a delete") {
-                    for c in &combos {
-                        press_combo(pid, c, fg);
+                } else {
+                    if let Ok(combos) = keys::parse("cmd+a") {
+                        for c in &combos {
+                            press_combo(pid, c, fg);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(35));
+                    if let Ok(combos) = keys::parse("delete") {
+                        for c in &combos {
+                            press_combo(pid, c, fg);
+                        }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                std::thread::sleep(Duration::from_millis(35));
             }
 
-            type_keys(pid, text, fg);
+            let used_paste = fg && !via_keys && !text.is_ascii() && paste_text_foreground(pid, text);
+            if !used_paste {
+                type_keys(pid, text, fg);
+            }
             if submit {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(Duration::from_millis(60));
                 if let Ok(combos) = keys::parse("return") {
                     for c in &combos {
                         press_combo(pid, c, fg);
@@ -1504,12 +2102,22 @@ fn act_inner(states: &mut States, t: &Target, tool: &str, args: &Value, before_f
                 }
             }
             Ok(format!(
-                "{}typed {} characters as key events{}{}",
+                "{}{} {} characters{}{}",
                 if clear { "cleared and " } else { "" },
+                if used_paste { "pasted" } else { "typed" },
                 text.chars().count(),
                 if submit { " and pressed return" } else { "" },
                 if fg { " (foreground)" } else { "" }
             ))
+        }
+        "computer_hotkey" => {
+            let name = args
+                .get("name")
+                .or_else(|| args.get("hotkey"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("`name` is required, e.g. \"space_right\" or \"next_input_source\""))?;
+            before_foreground()?;
+            run_symbolic_hotkey(name)
         }
         "computer_key" => {
             let spec = args
@@ -1574,9 +2182,38 @@ fn act_inner(states: &mut States, t: &Target, tool: &str, args: &Value, before_f
             let from = point_arg(states, t, args.get("from"), "from")?;
             let to = point_arg(states, t, args.get("to"), "to")?;
             before_foreground()?;
-                activate(t, win.as_ref());
+            activate(t, win.as_ref());
             drag(pid, from, to)?;
             Ok("dragged (foreground: dragging moves the real pointer)".into())
+        }
+        "computer_clipboard" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("read").trim().to_ascii_lowercase();
+            match action.as_str() {
+                "read" | "get" => {
+                    let bytes = read_clipboard_bytes().unwrap_or_default();
+                    let text = String::from_utf8_lossy(&bytes);
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        Ok("clipboard is empty".into())
+                    } else {
+                        let total = trimmed.chars().count();
+                        let snippet: String = trimmed.chars().take(4000).collect();
+                        let suffix = if total > 4000 { "… (truncated)" } else { "" };
+                        Ok(format!("clipboard ({total} chars): {snippet}{suffix}"))
+                    }
+                }
+                "write" | "set" => {
+                    let text = args
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| anyhow!("`text` is required for computer_clipboard write"))?;
+                    if !write_clipboard_bytes(text.as_bytes()) {
+                        bail!("failed to write to macOS clipboard");
+                    }
+                    Ok(format!("copied {} chars to clipboard", text.chars().count()))
+                }
+                other => bail!("computer_clipboard `action` must be \"read\" or \"write\", not `{other}`"),
+            }
         }
         "computer_set_value" => {
             let n = args.get("element").and_then(Value::as_u64).ok_or_else(|| anyhow!("`element` is required"))?;
@@ -1698,5 +2335,42 @@ mod person_tests {
         let (jpg, w, h) = resize_jpeg_in_memory(&tiny_png, MAX_IMAGE_EDGE, 0.72).expect("imageio resize");
         assert!(!jpg.is_empty());
         assert_eq!((w, h), (1, 1));
+    }
+
+    #[test]
+    fn parses_macos_symbolic_hotkeys_and_modifiers() {
+        let plist = json!({
+            "AppleSymbolicHotKeys": {
+                "64": { "enabled": true, "value": { "parameters": [32, 49, 1048576] } },
+                "79": { "enabled": true, "value": { "parameters": [65535, 123, 262144] } },
+                "60": { "enabled": false, "value": { "parameters": [32, 49, 262144] } }
+            }
+        });
+        let spot = parse_symbolic_hotkey_plist(&plist, 64).unwrap();
+        assert_eq!(spot.code, 49);
+        assert_eq!(spot.flags, keys::FLAG_CMD);
+
+        let left = parse_symbolic_hotkey_plist(&plist, 79).unwrap();
+        assert_eq!(left.code, 123);
+        assert_eq!(left.flags, keys::FLAG_CONTROL);
+
+        assert!(parse_symbolic_hotkey_plist(&plist, 60).is_none());
+        assert_eq!(symbolic_hotkey_spec("space_right").map(|t| t.0), Some(81));
+        assert_eq!(symbolic_hotkey_spec("next_input_source").map(|t| t.0), Some(61));
+        assert_eq!(symbolic_hotkey_spec("focus_next_window").map(|t| t.0), Some(27));
+        assert_eq!(symbolic_hotkey_spec("focus_menu_bar").map(|t| t.0), Some(7));
+        assert_eq!(symbolic_hotkey_spec("screenshot_to_clipboard").map(|t| t.0), Some(29));
+        assert!(symbolic_hotkey_spec("unknown_key").is_none());
+
+        assert_eq!(parse_click_modifiers(&json!({})).unwrap(), 0);
+        assert_eq!(
+            parse_click_modifiers(&json!({"modifiers": ["cmd", "shift"]})).unwrap(),
+            keys::FLAG_CMD | keys::FLAG_SHIFT
+        );
+        assert_eq!(
+            parse_click_modifiers(&json!({"modifiers": "option+ctrl"})).unwrap(),
+            keys::FLAG_ALT | keys::FLAG_CONTROL
+        );
+        assert!(parse_click_modifiers(&json!({"modifiers": ["bogus"]})).is_err());
     }
 }

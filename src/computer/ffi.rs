@@ -33,6 +33,9 @@ pub const kCGWindowListOptionOnScreenOnly: u32 = 1;
 pub const kCGWindowListExcludeDesktopElements: u32 = 16;
 
 pub const kCGHIDEventTap: u32 = 0;
+pub const kCGHeadInsertEventTap: u32 = 0;
+pub const kCGEventTapOptionDefault: u32 = 0;
+pub const kCGEventTapOptionListenOnly: u32 = 1;
 pub const kCGEventSourceStateHIDSystemState: i32 = 1;
 /// Any input event (`kCGAnyInputEventType`).
 pub const kCGAnyInputEventType: u32 = !0;
@@ -42,10 +45,32 @@ pub const kCGEventRightMouseDown: u32 = 3;
 pub const kCGEventRightMouseUp: u32 = 4;
 pub const kCGEventMouseMoved: u32 = 5;
 pub const kCGEventLeftMouseDragged: u32 = 6;
+pub const kCGEventKeyDown: u32 = 10;
+pub const kCGEventKeyUp: u32 = 11;
+pub const kCGEventFlagsChanged: u32 = 12;
+pub const kCGEventTapDisabledByTimeout: u32 = 0xFFFF_FFFE;
+pub const kCGEventTapDisabledByUserInput: u32 = 0xFFFF_FFFF;
 pub const kCGEventOtherMouseDown: u32 = 25;
 pub const kCGEventOtherMouseUp: u32 = 26;
 pub const kCGMouseEventClickState: u32 = 1;
+pub const kCGKeyboardEventKeycode: u32 = 9;
+pub const kCGEventSourceUserData: u32 = 42;
 pub const kCGScrollEventUnitLine: u32 = 1;
+
+/// Magic `kCGEventSourceUserData` tag written onto events posted by `agl` so
+/// `override_guard` distinguishes synthetic pointer/key events from physical input.
+pub const AGL_OWN_EVENT_USER_DATA: i64 = 0x5355_4D55_5343_5541; // "SUMUSCUA"
+
+pub type CGEventTapProxy = *mut c_void;
+pub type CFMachPortRef = CFTypeRef;
+pub type CFRunLoopSourceRef = CFTypeRef;
+pub type CFRunLoopRef = CFTypeRef;
+pub type CGEventTapCallBack = unsafe extern "C" fn(
+    proxy: CGEventTapProxy,
+    ty: u32,
+    event: CGEventRef,
+    user_info: *mut c_void,
+) -> CGEventRef;
 
 pub const FLAG_SHIFT: u64 = 0x0002_0000;
 pub const FLAG_CONTROL: u64 = 0x0004_0000;
@@ -136,6 +161,11 @@ extern "C" {
     pub fn CFDataCreateMutable(alloc: CFTypeRef, capacity: CFIndex) -> CFTypeRef;
     pub fn CFDataGetLength(data: CFTypeRef) -> CFIndex;
     pub fn CFDataGetBytePtr(data: CFTypeRef) -> *const u8;
+    pub static kCFRunLoopCommonModes: CFStringRef;
+    pub fn CFMachPortCreateRunLoopSource(alloc: CFTypeRef, port: CFMachPortRef, order: CFIndex) -> CFRunLoopSourceRef;
+    pub fn CFRunLoopGetCurrent() -> CFRunLoopRef;
+    pub fn CFRunLoopAddSource(rl: CFRunLoopRef, source: CFRunLoopSourceRef, mode: CFStringRef);
+    pub fn CFRunLoopRun();
 }
 
 #[link(name = "ImageIO", kind = "framework")]
@@ -191,17 +221,63 @@ extern "C" {
     pub fn CGPreflightScreenCaptureAccess() -> bool;
     pub fn CGRequestScreenCaptureAccess() -> bool;
     pub fn CGEventSourceCreate(state: i32) -> CGEventSourceRef;
+    pub fn CGEventSourceSetUserData(source: CGEventSourceRef, user_data: i64);
+    pub fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     pub fn CGEventCreateMouseEvent(source: CGEventSourceRef, ty: u32, at: CGPoint, button: u32) -> CGEventRef;
     pub fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, key: u16, down: bool) -> CGEventRef;
     pub fn CGEventKeyboardSetUnicodeString(event: CGEventRef, len: usize, chars: *const u16);
     pub fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    pub fn CGEventGetFlags(event: CGEventRef) -> u64;
     pub fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
+    pub fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+    pub fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     pub fn CGEventCreateScrollWheelEvent2(source: CGEventSourceRef, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
     pub fn CGEventSetLocation(event: CGEventRef, at: CGPoint);
     pub fn CGEventPost(tap: u32, event: CGEventRef);
     pub fn CGEventPostToPid(pid: i32, event: CGEventRef);
     pub fn CGEventSourceSecondsSinceLastEventType(state: i32, ty: u32) -> f64;
+    pub fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: CGEventTapCallBack,
+        user_info: *mut c_void,
+    ) -> CFMachPortRef;
+    pub fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
+    pub fn CGMainDisplayID() -> u32;
+    pub fn CGDisplayBounds(display: u32) -> CGRect;
+    pub fn CGDisplayCreateImage(display: u32) -> CFTypeRef;
+    pub fn CGImageGetWidth(image: CFTypeRef) -> usize;
+    pub fn CGImageGetHeight(image: CFTypeRef) -> usize;
+    pub fn CGColorSpaceCreateDeviceRGB() -> CFTypeRef;
+    pub fn CGBitmapContextCreate(
+        data: *mut c_void,
+        width: usize,
+        height: usize,
+        bits_per_component: usize,
+        bytes_per_row: usize,
+        space: CFTypeRef,
+        bitmap_info: u32,
+    ) -> CFTypeRef;
+    pub fn CGContextSetInterpolationQuality(ctx: CFTypeRef, quality: i32);
+    pub fn CGContextDrawImage(ctx: CFTypeRef, rect: CGRect, image: CFTypeRef);
+    pub fn CGContextSetRGBFillColor(ctx: CFTypeRef, r: f64, g: f64, b: f64, a: f64);
+    pub fn CGContextSetRGBStrokeColor(ctx: CFTypeRef, r: f64, g: f64, b: f64, a: f64);
+    pub fn CGContextSetLineWidth(ctx: CFTypeRef, width: f64);
+    pub fn CGContextFillEllipseInRect(ctx: CFTypeRef, rect: CGRect);
+    pub fn CGContextStrokeEllipseInRect(ctx: CFTypeRef, rect: CGRect);
+    pub fn CGBitmapContextCreateImage(ctx: CFTypeRef) -> CFTypeRef;
+    pub fn CGGetDisplaysWithPoint(
+        point: CGPoint,
+        max_displays: u32,
+        displays: *mut u32,
+        matching_display_count: *mut u32,
+    ) -> i32;
 }
+
+pub const kCGImageAlphaPremultipliedLast: u32 = 1;
+pub const kCGInterpolationMedium: i32 = 4;
 
 /// An owned CoreFoundation reference, released on drop.
 pub struct Cf(pub CFTypeRef);

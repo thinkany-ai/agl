@@ -15,6 +15,8 @@ mod ffi;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
+pub mod override_guard;
+#[cfg(target_os = "macos")]
 mod ui;
 
 /// The argument that runs agl as the computer-use helper.
@@ -134,9 +136,13 @@ mod helper {
     /// Actions `computer_steps` runs, and the most it takes.
     const STEP_TOOLS: &[&str] = &[
         "computer_click",
+        "computer_move",
+        "computer_drag",
         "computer_type",
         "computer_key",
+        "computer_hotkey",
         "computer_scroll",
+        "computer_clipboard",
         "computer_set_value",
         "computer_action",
         "computer_wait",
@@ -182,13 +188,33 @@ mod helper {
         }
         let mut done: Vec<Value> = Vec::new();
         let mut failed: Option<String> = None;
+        let mut override_event: Option<super::override_guard::OverrideEvent> = None;
+        let start_override_epoch = super::override_guard::current_epoch();
         for (i, s) in list.iter().enumerate() {
+            if let Some(ev) = super::override_guard::triggered_since(start_override_epoch) {
+                failed = Some(format!("step {}: user_override: {}", i + 1, ev.reason));
+                override_event = Some(ev);
+                break;
+            }
             if super::ui::stopped(session, turn) {
                 failed = Some(format!("step {}: stopped_by_user: the person pressed Stop on their screen", i + 1));
                 break;
             }
             if i > 0 {
-                std::thread::sleep(BETWEEN_STEPS);
+                let mut wait_left = BETWEEN_STEPS.as_millis() as u64;
+                while wait_left > 0 {
+                    if let Some(ev) = super::override_guard::triggered_since(start_override_epoch) {
+                        failed = Some(format!("step {}: user_override: {}", i + 1, ev.reason));
+                        override_event = Some(ev);
+                        break;
+                    }
+                    let slice = wait_left.min(20);
+                    std::thread::sleep(Duration::from_millis(slice));
+                    wait_left -= slice;
+                }
+                if failed.is_some() {
+                    break;
+                }
             }
             let tool = s["tool"].as_str().unwrap_or_default();
             let mut step_args = s.get("args").cloned().unwrap_or(json!({}));
@@ -206,11 +232,16 @@ mod helper {
                 super::ui::busy(operator, &t.app.name, session, turn, step);
                 let mut remaining = ms;
                 while remaining > 0 {
+                    if let Some(ev) = super::override_guard::triggered_since(start_override_epoch) {
+                        failed = Some(format!("step {}: user_override: {}", i + 1, ev.reason));
+                        override_event = Some(ev);
+                        break;
+                    }
                     if super::ui::stopped(session, turn) {
                         failed = Some(format!("step {}: stopped_by_user: the person pressed Stop on their screen", i + 1));
                         break;
                     }
-                    let slice = remaining.min(100);
+                    let slice = remaining.min(20);
                     std::thread::sleep(Duration::from_millis(slice));
                     remaining -= slice;
                 }
@@ -230,7 +261,12 @@ mod helper {
                 // follow quickly, still visible.
                 std::thread::sleep(if i == 0 { super::ui::OUTLINE_LEAD } else { super::ui::OUTLINE_LEAD / 2 });
             }
-            let before_foreground = || mac::wait_for_person(&|| super::ui::stopped(session, turn));
+            let before_foreground = || {
+                mac::wait_for_person(&|| {
+                    super::ui::stopped(session, turn)
+                        || super::override_guard::triggered_since(start_override_epoch).is_some()
+                })
+            };
             let acted = mac::act(states, t, tool, &step_args, &before_foreground);
             if outline.is_some() {
                 super::ui::unmark();
@@ -243,11 +279,17 @@ mod helper {
                 }
             }
         }
+        if failed.is_some() || override_event.is_some() {
+            mac::release_all_inputs();
+        }
         std::thread::sleep(SETTLE);
         let mut r = states.snapshot(t, window, screenshot, max)?;
         r["steps"] = json!(done);
         if let Some(f) = failed {
             r["step_error"] = json!(f);
+        }
+        if let Some(ev) = override_event {
+            r["user_override"] = json!(ev);
         }
         Ok(r)
     }
@@ -264,6 +306,104 @@ mod helper {
         match op {
             "permissions" => Ok(mac::permissions(args.get("request").and_then(Value::as_bool).unwrap_or(false))),
             "list_apps" => mac::list_apps(),
+            "capture_screen" => {
+                let max_edge = args.get("max_edge").and_then(Value::as_u64).unwrap_or(1280) as u32;
+                let quality = args.get("quality").and_then(Value::as_f64).unwrap_or(0.72);
+                let prev_hash = args.get("prev_hash").and_then(Value::as_str);
+                mac::capture_screen(max_edge, quality, prev_hash)
+            }
+            "annotate" => {
+                let mode = args.get("mode").and_then(Value::as_str).unwrap_or("replace");
+                if mode == "clear" {
+                    super::ui::clear_annotations();
+                    return Ok(json!({ "ok": true, "count": 0 }));
+                }
+                let ttl_ms = args.get("ttl_ms").and_then(Value::as_u64);
+                let mut items = args
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| {
+                                let r = v.get("rect")?;
+                                Some(super::ui::AnnotationSpec {
+                                    rect: super::ffi::CGRect {
+                                        origin: super::ffi::CGPoint {
+                                            x: r.get("x")?.as_f64()?,
+                                            y: r.get("y")?.as_f64()?,
+                                        },
+                                        size: super::ffi::CGSize {
+                                            width: r.get("width")?.as_f64()?,
+                                            height: r.get("height")?.as_f64()?,
+                                        },
+                                    },
+                                    label: v.get("label").and_then(Value::as_str).map(str::to_string),
+                                    color: v.get("color").and_then(Value::as_str).map(str::to_string),
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                // Optional in-place confirmation target: resolves AX element or screen point directly to screen rect.
+                if let Some(target_obj) = args.get("target").filter(|v| v.is_object()) {
+                    let target_session = target_obj.get("session").and_then(Value::as_str).unwrap_or("");
+                    let tool = target_obj.get("tool").and_then(Value::as_str).unwrap_or("computer_click");
+                    let step_args = target_obj.get("args").cloned().unwrap_or(json!({}));
+                    if let Ok(app) = app_of(target_obj) {
+                        let t = Target { session: target_session, app: &app };
+                        if let Some(rect) = mac::target_rect(states, &t, tool, &step_args) {
+                            items.push(super::ui::AnnotationSpec {
+                                rect,
+                                label: target_obj.get("label").and_then(Value::as_str).map(str::to_string),
+                                color: target_obj
+                                    .get("color")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                                    .or_else(|| Some("red".to_string())),
+                            });
+                        }
+                    }
+                }
+                let count = items.len();
+                super::ui::annotate(items, ttl_ms);
+                Ok(json!({ "ok": true, "count": count }))
+            }
+            "guard" => {
+                let action = args.get("action").and_then(Value::as_str).unwrap_or("poll");
+                match action {
+                    "arm" => {
+                        let epoch = super::override_guard::arm();
+                        Ok(json!({
+                            "armed": true,
+                            "epoch": epoch,
+                            "tap_ready": super::override_guard::tap_ready(),
+                        }))
+                    }
+                    "disarm" => {
+                        super::override_guard::disarm();
+                        Ok(json!({
+                            "armed": false,
+                            "epoch": super::override_guard::current_epoch(),
+                        }))
+                    }
+                    "release" => {
+                        mac::release_all_inputs();
+                        Ok(json!({ "released": true }))
+                    }
+                    "poll" => {
+                        let since = args.get("since_epoch").and_then(Value::as_u64).unwrap_or(0);
+                        let event = super::override_guard::triggered_since(since);
+                        Ok(json!({
+                            "armed": super::override_guard::is_armed(),
+                            "epoch": super::override_guard::current_epoch(),
+                            "tap_ready": super::override_guard::tap_ready(),
+                            "ptt_active": super::override_guard::is_ptt_active(),
+                            "override": event,
+                        }))
+                    }
+                    other => bail!("unknown guard action `{other}`"),
+                }
+            }
             // Which app a call is for: {bundle_id, name, running}.
             "resolve" => {
                 let q = args.get("app").and_then(Value::as_str).ok_or_else(|| anyhow!("`app` is required"))?;
@@ -312,12 +452,18 @@ mod helper {
                     return Ok(r);
                 }
                 // What it acts on is outlined a moment first (ui.rs).
+                let start_override_epoch = super::override_guard::current_epoch();
                 let outline = mac::target_rect(states, &t, tool, &args);
                 if let Some(r) = outline {
                     super::ui::mark(r);
                     std::thread::sleep(super::ui::OUTLINE_LEAD);
                 }
-                let before_foreground = || mac::wait_for_person(&|| super::ui::stopped(session, turn));
+                let before_foreground = || {
+                mac::wait_for_person(&|| {
+                    super::ui::stopped(session, turn)
+                        || super::override_guard::triggered_since(start_override_epoch).is_some()
+                })
+            };
                 let acted = mac::act(states, &t, tool, &args, &before_foreground);
                 if outline.is_some() {
                     super::ui::unmark();

@@ -70,6 +70,15 @@ static STOPS: Mutex<Option<HashMap<String, Stop>>> = Mutex::new(None);
 static SHOWN: Mutex<Option<(String, Option<String>)>> = Mutex::new(None);
 /// Bumped by every call; a hide that finds it changed leaves the panel.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Bumped by every `annotate` / `clear_annotations` call for TTL auto-clear.
+static ANNOTATE_GEN: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+pub struct AnnotationSpec {
+    pub rect: CGRect,
+    pub label: Option<String>,
+    pub color: Option<String>,
+}
 
 /// Whether the person stopped `session` for `turn`. A call of another turn
 /// lifts the stop (the person asked again).
@@ -114,6 +123,11 @@ pub fn run(worker: impl FnOnce() -> i32 + Send + 'static) -> i32 {
 /// Shows the panel for a call on `app` by `operator` in `session`, with the
 /// step being done (`step_text`) when there is one.
 pub fn busy(operator: &str, app: &str, session: &str, turn: Option<&str>, step: Option<String>) {
+    // Live CUA sessions render their own top-center floating capsule HUD; suppress the legacy
+    // bottom-right AGL status bar so the two overlays never clutter the desktop.
+    if session.starts_with("lcua_") || turn.is_some_and(|t| t.starts_with("live-")) {
+        return;
+    }
     *SHOWN.lock().unwrap() = Some((session.to_string(), turn.map(str::to_string)));
     let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let text = match step {
@@ -146,6 +160,31 @@ pub fn unmark() {
     DispatchQueue::main().exec_async(|| UI.with(|ui| ui.borrow().hide_outline()));
 }
 
+/// Renders one or more persistent visual guide boxes (and optional labels) on
+/// screen without taking focus or appearing in screen captures.
+pub fn annotate(items: Vec<AnnotationSpec>, ttl_ms: Option<u64>) {
+    let gen = ANNOTATE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+    let clamped = items.into_iter().take(8).collect::<Vec<_>>();
+    DispatchQueue::main().exec_async(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            UI.with(|ui| ui.borrow_mut().show_annotations(mtm, &clamped));
+        }
+    });
+    let ttl = ttl_ms.unwrap_or(8_000).clamp(500, 60_000);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(ttl));
+        if ANNOTATE_GEN.load(Ordering::SeqCst) == gen {
+            DispatchQueue::main().exec_async(|| UI.with(|ui| ui.borrow_mut().clear_annotations()));
+        }
+    });
+}
+
+/// Immediately clears all persistent visual annotations.
+pub fn clear_annotations() {
+    ANNOTATE_GEN.fetch_add(1, Ordering::SeqCst);
+    DispatchQueue::main().exec_async(|| UI.with(|ui| ui.borrow_mut().clear_annotations()));
+}
+
 fn chinese() -> bool {
     NSLocale::preferredLanguages().firstObject().is_some_and(|l| l.to_string().starts_with("zh"))
 }
@@ -170,8 +209,10 @@ pub fn step_text(tool: &str, name: Option<&str>, args: &serde_json::Value) -> Op
             args.get("keys").or_else(|| args.get("key")).and_then(|v| v.as_str()).unwrap_or_default()
         ),
         "computer_wait" => (if zh { "等待页面加载" } else { "Waiting" }).into(),
+        "computer_move" => (if zh { "悬停" } else { "Hovering" }).into(),
         "computer_scroll" => (if zh { "滚动" } else { "Scrolling" }).into(),
         "computer_drag" => (if zh { "拖动" } else { "Dragging" }).into(),
+        "computer_clipboard" => (if zh { "读写剪贴板" } else { "Clipboard" }).into(),
         "computer_set_value" => format!("{}{}", if zh { "设置" } else { "Setting " }, quoted(name.unwrap_or(""))),
         "computer_action" => format!("{}{}", if zh { "操作" } else { "Using " }, quoted(name.unwrap_or(""))),
         "computer_get_state" => (if zh { "查看窗口" } else { "Looking at the window" }).into(),
@@ -208,6 +249,7 @@ define_class!(
 struct Ui {
     panel: Option<(Retained<NSPanel>, Retained<NSTextField>, Retained<StopTarget>)>,
     outline: Option<Retained<NSPanel>>,
+    annotations: Vec<Retained<NSPanel>>,
 }
 
 thread_local! {
@@ -312,6 +354,62 @@ impl Ui {
     fn hide_outline(&self) {
         if let Some(o) = &self.outline {
             o.orderOut(None);
+        }
+    }
+
+    fn show_annotations(&mut self, mtm: MainThreadMarker, items: &[AnnotationSpec]) {
+        self.clear_annotations();
+        let Some(primary) = NSScreen::screens(mtm).firstObject() else { return };
+        let ph = primary.frame().size.height;
+        for item in items {
+            let pad = 4.0;
+            let w = item.rect.size.width.max(16.0) + 2.0 * pad;
+            let h = item.rect.size.height.max(16.0) + 2.0 * pad;
+            let frame = NSRect::new(
+                NSPoint::new(item.rect.origin.x - pad, ph - item.rect.origin.y - item.rect.size.height - pad),
+                NSSize::new(w, h),
+            );
+            let p = floating(mtm, frame);
+            p.setOpaque(false);
+            p.setIgnoresMouseEvents(true);
+            p.setHasShadow(false);
+            let color = match item.color.as_deref() {
+                Some("orange") | Some("amber") => NSColor::systemOrangeColor().colorWithAlphaComponent(0.32),
+                Some("green") => NSColor::systemGreenColor().colorWithAlphaComponent(0.30),
+                Some("red") => NSColor::systemRedColor().colorWithAlphaComponent(0.32),
+                _ => NSColor::systemBlueColor().colorWithAlphaComponent(0.28),
+            };
+            p.setBackgroundColor(Some(&color));
+            p.orderFrontRegardless();
+            self.annotations.push(p);
+
+            if let Some(label) = item.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let lw = (label.chars().count() as f64 * 10.0 + 24.0).clamp(72.0, 320.0);
+                let lh = 26.0;
+                let lx = frame.origin.x;
+                let ly = (frame.origin.y + frame.size.height + 4.0).min(ph - lh - 8.0);
+                let badge = floating(mtm, NSRect::new(NSPoint::new(lx, ly), NSSize::new(lw, lh)));
+                badge.setOpaque(false);
+                badge.setIgnoresMouseEvents(true);
+                badge.setHasShadow(true);
+                badge.setBackgroundColor(Some(&NSColor::colorWithCalibratedWhite_alpha(0.10, 0.92)));
+                if let Some(content) = badge.contentView() {
+                    let field = NSTextField::labelWithString(&NSString::from_str(label), mtm);
+                    field.setFrame(NSRect::new(NSPoint::new(10.0, 4.0), NSSize::new(lw - 20.0, 18.0)));
+                    field.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+                    field.setTextColor(Some(&NSColor::whiteColor()));
+                    field.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+                    content.addSubview(&field);
+                }
+                badge.orderFrontRegardless();
+                self.annotations.push(badge);
+            }
+        }
+    }
+
+    fn clear_annotations(&mut self) {
+        for p in self.annotations.drain(..) {
+            p.orderOut(None);
         }
     }
 }

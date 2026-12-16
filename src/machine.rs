@@ -54,6 +54,9 @@ impl Runtime {
         match method {
             "computer.permissions" => return self.computer.permissions(cfg, origin, &params).await,
             "computer.resolve" => return self.computer.resolve(cfg, origin, &params).await,
+            "computer.capture_screen" => return self.computer.capture_screen(cfg, origin, &params).await,
+            "computer.annotate" => return self.computer.annotate(cfg, origin, &params).await,
+            "computer.guard" => return self.computer.guard(cfg, origin, &params).await,
             "computer.stop" => return Ok(self.computer.stop(origin, &params)),
             "computer.reset" => return Ok(self.computer.reset(origin, &params)),
             _ => {}
