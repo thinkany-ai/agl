@@ -59,17 +59,47 @@ impl Protocol {
             Protocol::Cursor | Protocol::Pi => "oneshot",
         }
     }
+}
 
-    /// `extra_args`, `instructions` and `ephemeral` say which
-    /// `session.create` launch settings the agent takes (agl 0.3.12+).
-    pub fn features(self) -> Vec<String> {
-        let f: &[&str] = match self {
-            Protocol::Claude => &["warm", "approvals", "steer", "interrupt", "models", "effort", "extra_args", "instructions", "ephemeral"],
-            Protocol::Codex => &["warm", "approvals", "steer", "interrupt", "models", "effort", "extra_args", "instructions", "ephemeral"],
-            Protocol::Acp => &["warm", "approvals", "interrupt", "models", "extra_args"],
-            Protocol::Cursor | Protocol::Pi => &["resume", "interrupt", "models", "extra_args"],
-        };
-        f.iter().map(|s| s.to_string()).collect()
+/// Typed capability contract for an agent driver. Deliberately omits `Default`
+/// so adding a capability forces every protocol branch in
+/// [`AgentDef::feature_contract`] to declare support explicitly at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentFeatureContract {
+    pub warm: bool,
+    pub resume: bool,
+    pub approvals: bool,
+    pub steer: bool,
+    pub interrupt: bool,
+    pub models: bool,
+    pub effort: bool,
+    pub extra_args: bool,
+    pub instructions: bool,
+    pub ephemeral: bool,
+    pub question: bool,
+    pub isolated_home: bool,
+}
+
+impl AgentFeatureContract {
+    pub fn to_feature_names(self) -> Vec<String> {
+        [
+            (self.warm, "warm"),
+            (self.resume, "resume"),
+            (self.approvals, "approvals"),
+            (self.steer, "steer"),
+            (self.interrupt, "interrupt"),
+            (self.models, "models"),
+            (self.effort, "effort"),
+            (self.extra_args, "extra_args"),
+            (self.instructions, "instructions"),
+            (self.ephemeral, "ephemeral"),
+            (self.question, "question"),
+            (self.isolated_home, "isolated_home"),
+        ]
+        .into_iter()
+        .filter(|&(on, _)| on)
+        .map(|(_, name)| name.to_string())
+        .collect()
     }
 }
 
@@ -85,20 +115,58 @@ pub struct AgentDef {
 }
 
 impl AgentDef {
-    /// What this agent takes (`Protocol::features`), plus `instructions`
-    /// for the built-in agents whose CLI appends to its own system prompt:
-    /// Pi and OMP (`--append-system-prompt`), Grok (ACP `_meta.rules`),
-    /// Antigravity (ACP `_meta.antigravity.systemPrompt.append`); and
-    /// `effort` for Antigravity (its ACP `thought_level` option).
+    /// Typed capability contract for this agent (compile-time exhaustive).
+    pub fn feature_contract(&self) -> AgentFeatureContract {
+        let appends_instructions = self.appends_instructions().is_some();
+        let isolated_home = isolation::supports_isolation(self);
+        match self.protocol {
+            Protocol::Claude | Protocol::Codex => AgentFeatureContract {
+                warm: true,
+                resume: false,
+                approvals: true,
+                steer: true,
+                interrupt: true,
+                models: true,
+                effort: true,
+                extra_args: true,
+                instructions: true,
+                ephemeral: true,
+                question: true,
+                isolated_home,
+            },
+            Protocol::Acp => AgentFeatureContract {
+                warm: true,
+                resume: false,
+                approvals: true,
+                steer: false,
+                interrupt: true,
+                models: true,
+                effort: self.id == "antigravity",
+                extra_args: true,
+                instructions: appends_instructions,
+                ephemeral: false,
+                question: false,
+                isolated_home,
+            },
+            Protocol::Cursor | Protocol::Pi => AgentFeatureContract {
+                warm: false,
+                resume: true,
+                approvals: false,
+                steer: false,
+                interrupt: true,
+                models: true,
+                effort: false,
+                extra_args: true,
+                instructions: appends_instructions,
+                ephemeral: false,
+                question: false,
+                isolated_home,
+            },
+        }
+    }
+
     pub fn features(&self) -> Vec<String> {
-        let mut f = self.protocol.features();
-        if self.appends_instructions().is_some() && !f.iter().any(|x| x == "instructions") {
-            f.push("instructions".into());
-        }
-        if (self.id.as_str(), self.protocol) == ("antigravity", Protocol::Acp) && !f.iter().any(|x| x == "effort") {
-            f.push("effort".into());
-        }
-        f
+        self.feature_contract().to_feature_names()
     }
 
     /// How a built-in agent outside Claude Code and Codex takes
@@ -520,6 +588,80 @@ fn write_no_browser(_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// One timed stage of starting an agent driver (`Driver::spawn`), logged
+/// locally and attached to `TurnEnded.timing.open_steps` on cold launches
+/// and startup failures.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpenStep {
+    pub step: String,
+    pub ms: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Error returned by [`Driver::spawn`], preserving completed/failed startup steps.
+#[derive(Debug)]
+pub struct SpawnError {
+    pub error: anyhow::Error,
+    pub open_steps: Vec<OpenStep>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct OpenTracker {
+    steps: Vec<OpenStep>,
+}
+
+impl OpenTracker {
+    fn new() -> Self {
+        Self { steps: Vec::new() }
+    }
+
+    pub(super) fn push(&mut self, step: &str, ms: u64, ok: bool, error: Option<String>) {
+        let error = error.map(|e| e.lines().next().unwrap_or_default().chars().take(160).collect());
+        self.steps.push(OpenStep { step: step.to_string(), ms, ok, error });
+    }
+
+    pub(super) fn record_sync<T>(&mut self, step: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let t0 = std::time::Instant::now();
+        match f() {
+            Ok(v) => {
+                self.push(step, t0.elapsed().as_millis() as u64, true, None);
+                Ok(v)
+            }
+            Err(e) => {
+                self.push(step, t0.elapsed().as_millis() as u64, false, Some(format!("{e:#}")));
+                Err(e)
+            }
+        }
+    }
+
+    pub(super) async fn record<T, F>(&mut self, step: &str, fut: F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let t0 = std::time::Instant::now();
+        match fut.await {
+            Ok(v) => {
+                self.push(step, t0.elapsed().as_millis() as u64, true, None);
+                Ok(v)
+            }
+            Err(e) => {
+                self.push(step, t0.elapsed().as_millis() as u64, false, Some(format!("{e:#}")));
+                Err(e)
+            }
+        }
+    }
+
+    fn summary(&self) -> String {
+        self.steps
+            .iter()
+            .map(|s| if s.ok { format!("{}={}ms", s.step, s.ms) } else { format!("{}=ERR({}ms)", s.step, s.ms) })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 pub enum Driver {
     Claude(claude::ClaudeDriver),
     Codex(codex::CodexDriver),
@@ -528,16 +670,48 @@ pub enum Driver {
 }
 
 impl Driver {
-    pub async fn spawn(spec: &SpawnSpec, tx: DriverTx) -> Result<Driver> {
-        let Some(bin) = find_binary_async(&spec.def).await else {
-            bail!("agent `{}` is not installed (looked for {} on PATH)", spec.def.id, spec.def.commands.join(", "));
+    pub async fn spawn(spec: &SpawnSpec, tx: DriverTx) -> std::result::Result<(Driver, Vec<OpenStep>), SpawnError> {
+        let mut tracker = OpenTracker::new();
+        let bin = match tracker
+            .record("find_binary", async {
+                find_binary_async(&spec.def).await.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "agent `{}` is not installed (looked for {} on PATH)",
+                        spec.def.id,
+                        spec.def.commands.join(", ")
+                    )
+                })
+            })
+            .await
+        {
+            Ok(bin) => bin,
+            Err(error) => {
+                crate::daemon_log::warn(
+                    "agents",
+                    format!("spawn failed: agent={} steps=[{}] error={error:#}", spec.def.id, tracker.summary()),
+                );
+                return Err(SpawnError { error, open_steps: tracker.steps });
+            }
         };
-        Ok(match spec.def.protocol {
-            Protocol::Claude => Driver::Claude(claude::ClaudeDriver::spawn(&bin, spec, tx).await?),
-            Protocol::Codex => Driver::Codex(codex::CodexDriver::spawn(&bin, spec, tx).await?),
-            Protocol::Acp => Driver::Acp(acp::AcpDriver::spawn(&bin, spec, tx).await?),
-            Protocol::Cursor | Protocol::Pi => Driver::OneShot(oneshot::OneShotDriver::new(bin, spec, tx)),
-        })
+        let res = match spec.def.protocol {
+            Protocol::Claude => claude::ClaudeDriver::spawn(&bin, spec, tx, &mut tracker).await.map(Driver::Claude),
+            Protocol::Codex => codex::CodexDriver::spawn(&bin, spec, tx, &mut tracker).await.map(Driver::Codex),
+            Protocol::Acp => acp::AcpDriver::spawn(&bin, spec, tx, &mut tracker).await.map(Driver::Acp),
+            Protocol::Cursor | Protocol::Pi => Ok(Driver::OneShot(oneshot::OneShotDriver::new(bin, spec, tx))),
+        };
+        match res {
+            Ok(driver) => {
+                crate::daemon_log::info("agents", format!("spawn ok: agent={} steps=[{}]", spec.def.id, tracker.summary()));
+                Ok((driver, tracker.steps))
+            }
+            Err(error) => {
+                crate::daemon_log::warn(
+                    "agents",
+                    format!("spawn failed: agent={} steps=[{}] error={error:#}", spec.def.id, tracker.summary()),
+                );
+                Err(SpawnError { error, open_steps: tracker.steps })
+            }
+        }
     }
 
     pub async fn prompt(&mut self, text: &str) -> Result<()> {
@@ -1530,6 +1704,25 @@ mod tests {
         for id in ["gemini", "opencode", "kimi", "hermes", "openclaw", "droid", "cursor"] {
             assert!(!takes(id), "{id}");
         }
+    }
+
+    #[test]
+    fn feature_contract_declares_typed_capabilities() {
+        let reg = registry(&Config::default());
+        let contract = |id: &str| reg.iter().find(|d| d.id == id).unwrap().feature_contract();
+
+        let claude = contract("claude");
+        assert!(claude.warm && claude.effort && claude.instructions && claude.question && claude.isolated_home);
+        let codex = contract("codex");
+        assert!(codex.warm && codex.effort && codex.instructions && codex.question && codex.isolated_home);
+        let agy = contract("antigravity");
+        assert!(agy.effort && agy.instructions && agy.isolated_home && !agy.question);
+        let gemini = contract("gemini");
+        assert!(!gemini.effort && !gemini.instructions && !gemini.isolated_home);
+        let cursor = contract("cursor");
+        assert!(!cursor.warm && cursor.resume && !cursor.effort);
+        let pi = contract("pi");
+        assert!(!pi.warm && pi.resume && pi.instructions && pi.isolated_home);
     }
 
     use super::*;

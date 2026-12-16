@@ -28,7 +28,7 @@ use crate::config::{self, Config};
 use crate::protocol::{now_ms, short_id, AgentEvent, BackgroundTask, EventEnvelope};
 use crate::shellenv;
 
-pub const ACCESS_LEVELS: &[&str] = &["full", "edit", "ask", "read_only"];
+pub const ACCESS_LEVELS: &[&str] = &["full", "auto", "edit", "ask", "read_only"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -710,16 +710,18 @@ impl Manager {
 
         let wanted_model = p.create.model.clone().filter(|s| !s.is_empty());
         let wanted_effort = p.create.effort.clone().filter(|s| !s.is_empty());
+        let wanted_access = p.create.access.clone().filter(|s| !s.is_empty());
         let mut meta = self.create(p.create)?;
         let need_model = wanted_model.as_ref().is_some_and(|m| meta.model.as_ref() != Some(m));
         let need_effort = wanted_effort.as_ref().is_some_and(|e| meta.effort.as_ref() != Some(e));
-        if need_model || need_effort {
+        let need_access = wanted_access.as_ref().is_some_and(|a| meta.access != *a);
+        if need_model || need_effort || need_access {
             meta = self.configure(
                 &meta.id,
                 ConfigureParams {
                     model: need_model.then(|| wanted_model.unwrap()),
                     effort: need_effort.then(|| wanted_effort.unwrap()),
-                    access: None,
+                    access: need_access.then(|| wanted_access.unwrap()),
                     name: None,
                 },
             )?;
@@ -1009,10 +1011,9 @@ fn check_launch(def: &agents::AgentDef, extra_args: &[String], instructions: Opt
     if extra_args.iter().any(|a| a.contains('\0')) {
         bail!("`extra_args` entries cannot contain NUL bytes");
     }
-    let features = def.features();
-    let supports = |f: &str| features.iter().any(|x| x == f);
+    let contract = def.feature_contract();
     if let Some(text) = instructions {
-        if !supports("instructions") {
+        if !contract.instructions {
             bail!("agent `{}` does not support `instructions` (no `instructions` in its features)", def.id);
         }
         if text.len() > MAX_INSTRUCTIONS_BYTES {
@@ -1022,7 +1023,7 @@ fn check_launch(def: &agents::AgentDef, extra_args: &[String], instructions: Opt
             bail!("`instructions` cannot contain NUL bytes");
         }
     }
-    if ephemeral && !supports("ephemeral") {
+    if ephemeral && !contract.ephemeral {
         bail!("agent `{}` does not support `ephemeral` (no `ephemeral` in its features)", def.id);
     }
     Ok(())
@@ -1095,6 +1096,275 @@ fn is_credential_conflict(err: &str) -> bool {
         || e.contains("invalid x-api-key")
 }
 
+/// Deterministic fingerprint of every launch input that affects the running
+/// child process; drift triggers an automatic restart once the session is idle.
+fn launch_spec_hash(meta: &SessionMeta, cfg: &Config, claude_use_login: bool) -> String {
+    use sha2::{Digest, Sha256};
+    let def = agents::find_def(cfg, &meta.agent);
+    let strip_api_key = meta.use_login
+        || (def.as_ref().is_some_and(|d| d.protocol == Protocol::Claude) && claude_use_login);
+    let mut env_pairs: Vec<(&str, &str)> = def
+        .as_ref()
+        .map(|d| d.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect())
+        .unwrap_or_default();
+    env_pairs.sort_unstable();
+    let payload = json!({
+        "agent": meta.agent,
+        "cwd": meta.cwd.to_string_lossy(),
+        "model": meta.model,
+        "effort": meta.effort,
+        "access": meta.access,
+        "extra_args": meta.extra_args,
+        "instructions": meta.instructions,
+        "ephemeral": meta.ephemeral,
+        "app_name": meta.app_name,
+        "agent_home": meta.agent_home.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        "strip_api_key": strip_api_key,
+        "commands": def.as_ref().map(|d| &d.commands),
+        "args": def.as_ref().map(|d| &d.args),
+        "env": env_pairs,
+    });
+    Sha256::digest(payload.to_string().as_bytes()).iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+const EARLY_CRASH_WINDOW: Duration = Duration::from_secs(15);
+const EARLY_RESUME_RESET_THRESHOLD: u32 = 2;
+const EARLY_CRASH_CIRCUIT_THRESHOLD: u32 = 3;
+
+#[derive(Debug, Clone)]
+struct ExitFacts<'a> {
+    outcome: &'a str,
+    error: &'a str,
+    is_claude: bool,
+    use_login: bool,
+    has_api_key: bool,
+    had_activity: bool,
+    aborting: bool,
+    has_native_id: bool,
+    resume_retried: bool,
+    elapsed: Duration,
+    early_resume_failures: u32,
+    consecutive_early_crashes: u32,
+    process_exited: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitAction {
+    CredentialFallback,
+    ResetBadNativeId { reason: &'static str },
+    CircuitBreak,
+    Finish,
+}
+
+/// Errors caused by external auth, quota/rate-limit, network, or model
+/// availability problems rather than a corrupt resumed native session.
+/// Never clear `native_id` on these errors so long conversations are not lost.
+fn is_non_resume_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    const PATTERNS: &[&str] = &[
+        // Auth / login expiry
+        "401",
+        "unauthorized",
+        "unauthenticated",
+        "not logged in",
+        "login required",
+        "please run /login",
+        "sign-in required",
+        "sign in again",
+        "re-authenticate",
+        "token expired",
+        "session expired",
+        "credentials expired",
+        "invalid api key",
+        "invalid x-api-key",
+        "authentication failed",
+        "authentication_error",
+        "access token could not be refreshed",
+        "token_revoked",
+        "token_invalidated",
+        // Quota / rate limit / overload
+        "429",
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "quota",
+        "credit balance",
+        "usage limit",
+        "billing",
+        "overloaded",
+        "529",
+        "503",
+        // Network / transport / timeout
+        "econnrefused",
+        "econnreset",
+        "etimedout",
+        "enotfound",
+        "dns",
+        "network error",
+        "network is unreachable",
+        "socket hang up",
+        "connection reset",
+        "connection refused",
+        "fetch failed",
+        "tls",
+        "ssl",
+        "certificate",
+        "timed out",
+        "timeout",
+        // Model availability
+        "model_not_found",
+        "model not found",
+        "unsupported model",
+        "invalid model",
+        "does not exist",
+        "not available on your",
+        "not supported when using",
+    ];
+    PATTERNS.iter().any(|p| e.contains(p))
+}
+
+/// Pure decision function centralizing turn-failure and early-exit recovery:
+/// API-key fallback, broken-resume auto-reset, and early-crash circuit breaking.
+fn plan_exit(f: &ExitFacts<'_>) -> ExitAction {
+    if f.aborting || f.outcome != "failed" {
+        return ExitAction::Finish;
+    }
+    if f.is_claude && !f.use_login && !f.had_activity && f.has_api_key && is_credential_conflict(f.error) {
+        return ExitAction::CredentialFallback;
+    }
+    if !f.had_activity && !f.resume_retried && f.has_native_id && f.error.contains("No conversation found with session ID") {
+        return ExitAction::ResetBadNativeId { reason: "missing_session_id" };
+    }
+    let early_zero = !f.had_activity && f.elapsed <= EARLY_CRASH_WINDOW;
+    if f.process_exited
+        && early_zero
+        && !is_non_resume_error(f.error)
+        && f.has_native_id
+        && !f.resume_retried
+        && f.early_resume_failures >= EARLY_RESUME_RESET_THRESHOLD
+    {
+        return ExitAction::ResetBadNativeId { reason: "repeated_early_resume_crash" };
+    }
+    if f.process_exited
+        && early_zero
+        && !is_non_resume_error(f.error)
+        && f.consecutive_early_crashes >= EARLY_CRASH_CIRCUIT_THRESHOLD
+    {
+        return ExitAction::CircuitBreak;
+    }
+    ExitAction::Finish
+}
+
+fn normalize_lexical(path: &std::path::Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(n) => out.push(n),
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+fn canonicalize_existing_prefix(path: &std::path::Path) -> PathBuf {
+    let mut tail = Vec::new();
+    let mut cur = path.to_path_buf();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&cur) {
+            return tail.into_iter().rev().fold(real, |acc, part| acc.join(part));
+        }
+        match (cur.file_name().map(|n| n.to_os_string()), cur.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                cur = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+/// Whether `raw_path` resolves inside `cwd` without touching `.git`.
+fn path_allowed_in_auto(cwd: &std::path::Path, raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    let given = expand_home(PathBuf::from(trimmed));
+    let joined = if given.is_absolute() { given } else { cwd.join(given) };
+    let Some(norm_target) = normalize_lexical(&joined) else {
+        return false;
+    };
+    let Some(norm_cwd) = normalize_lexical(cwd) else {
+        return false;
+    };
+    let real_cwd = canonicalize_existing_prefix(&norm_cwd);
+    let real_target = canonicalize_existing_prefix(&norm_target);
+    let Ok(rel) = real_target.strip_prefix(&real_cwd) else {
+        return false;
+    };
+    !rel.components().any(|c| c.as_os_str() == ".git")
+}
+
+fn is_dangerous_auto_command(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    let padded = format!(" {lower} ");
+    padded.contains(" sudo ")
+        || padded.contains(" rm -rf / ")
+        || padded.contains(" rm -fr / ")
+        || padded.contains(" rm -rf ~")
+        || padded.contains(" rm -fr ~")
+        || padded.contains(" mkfs")
+        || padded.contains(" dd if=")
+        || lower.contains(".git/")
+        || lower.ends_with("/.git")
+}
+
+/// Non-interactive permission decision for a tool request under `access`.
+/// Aligns `auto` across Claude/ACP with Codex's non-interactive `workspace-write`
+/// policy so headless hubs never hang in `waiting`: workspace-scoped edits and
+/// ordinary commands are allowed, while out-of-workspace file writes, `.git`
+/// writes, and privilege-escalating/destructive commands are denied immediately.
+fn permission_policy(
+    access: &str,
+    allow_session: bool,
+    tool: &str,
+    input: &Value,
+    cwd: &std::path::Path,
+) -> Option<(Decision, &'static str)> {
+    match access {
+        "read_only" => Some((Decision::Deny, "policy")),
+        "full" => Some((Decision::Allow, "policy")),
+        "auto" => {
+            let lower = tool.to_ascii_lowercase();
+            if matches!(lower.as_str(), "edit" | "write" | "write_file" | "file_write" | "multiedit" | "notebookedit") {
+                let target = input["file_path"]
+                    .as_str()
+                    .or_else(|| input["path"].as_str())
+                    .or_else(|| input["notebook_path"].as_str());
+                if target.is_some_and(|p| !path_allowed_in_auto(cwd, p)) {
+                    return Some((Decision::Deny, "policy"));
+                }
+            } else if matches!(lower.as_str(), "bash" | "shell" | "command" | "execute") {
+                let cmd = input["command"].as_str().or_else(|| input["cmd"].as_str()).unwrap_or_default();
+                if is_dangerous_auto_command(cmd) {
+                    return Some((Decision::Deny, "policy"));
+                }
+            }
+            Some((Decision::Allow, "policy"))
+        }
+        _ if allow_session => Some((Decision::AllowSession, "session")),
+        _ => None,
+    }
+}
+
 struct Pending {
     key: String,
     expires: Instant,
@@ -1107,6 +1377,7 @@ struct Running {
     first_event_ms: Option<u64>,
     first_text_ms: Option<u64>,
     launch_ms: Option<u64>,
+    open_steps: Option<Vec<agents::OpenStep>>,
     warm: bool,
     retrying: bool,
     activity: bool,
@@ -1129,7 +1400,12 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
     let mut approvals: HashMap<String, Pending> = HashMap::new();
     let mut questions: HashMap<String, Pending> = HashMap::new();
     let mut resume_retried = false;
+    let mut early_resume_failures = 0u32;
+    let mut consecutive_early_crashes = 0u32;
+    let mut circuit_until: Option<Instant> = None;
     let mut launch_ms: Option<u64> = None;
+    let mut launch_open_steps: Option<Vec<agents::OpenStep>> = None;
+    let mut running_spec_hash: Option<String> = None;
     let mut tick = tokio::time::interval(Duration::from_secs(5));
     let mut ticks: u64 = 0;
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1145,6 +1421,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                 d.shutdown().await;
             }
             permit = None;
+            running_spec_hash = None;
             let stopped = {
                 let mut m = shared.meta.lock().unwrap();
                 m.live = false;
@@ -1329,18 +1606,13 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         mgr.persist();
                     }
                     DriverMsg::Permission(ask) => {
-                        let (access, allow_session) = {
+                        let (access, allow_session, cwd) = {
                             let m = shared.meta.lock().unwrap();
-                            (m.access.clone(), m.allow_session)
+                            (m.access.clone(), m.allow_session, m.cwd.clone())
                         };
                         let request_id = short_id();
                         let timeout = mgr.cfg.read().unwrap().approval_timeout_secs;
-                        let policy = match access.as_str() {
-                            "read_only" => Some((Decision::Deny, "policy")),
-                            "full" => Some((Decision::Allow, "policy")),
-                            _ if allow_session => Some((Decision::AllowSession, "session")),
-                            _ => None,
-                        };
+                        let policy = permission_policy(&access, allow_session, &ask.tool, &ask.input, &cwd);
                         let decided_by = policy.filter(|_| driver.is_some()).map(|(_, by)| by.to_string());
                         emit!(AgentEvent::PermissionRequest {
                             request_id: request_id.clone(),
@@ -1421,29 +1693,47 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         };
                         let is_claude = agents::find_def(&mgr.cfg(), &agent).map(|d| d.protocol == Protocol::Claude).unwrap_or(false);
                         let err = error.clone().unwrap_or_default();
-                        // Retry once with the CLI's own login when an exported
-                        // API key was rejected before anything happened.
-                        if outcome == "failed" && is_claude && !use_login && !r.activity && is_credential_conflict(&err)
-                            && API_KEY_VARS.iter().any(|k| shellenv::has_var(k))
-                        {
-                            shared.meta.lock().unwrap().use_login = true;
-                            mgr.claude_use_login.store(true, Ordering::SeqCst);
-                            let _ = config::write_private(&config::home().join("state.json"), json!({"claude_use_login": true}).to_string().as_bytes());
-                            emit!(AgentEvent::Retrying { message: "API key rejected; retrying with the CLI's own login".into() });
-                            stop_driver!();
-                            queue.push_front((r.turn_id, r.prompt));
-                            continue;
+                        let elapsed = r.started.elapsed();
+                        if outcome == "completed" || r.activity {
+                            early_resume_failures = 0;
+                            consecutive_early_crashes = 0;
+                            resume_retried = false;
                         }
-                        // A resume id the runtime no longer knows: start over once.
-                        if outcome == "failed" && !r.activity && !resume_retried && native.is_some()
-                            && err.contains("No conversation found with session ID")
-                        {
-                            resume_retried = true;
-                            shared.meta.lock().unwrap().native_id = None;
-                            emit!(AgentEvent::Error { message: "the previous conversation was not found; starting a new one".into() });
-                            stop_driver!();
-                            queue.push_front((r.turn_id, r.prompt));
-                            continue;
+                        match plan_exit(&ExitFacts {
+                            outcome: &outcome,
+                            error: &err,
+                            is_claude,
+                            use_login,
+                            has_api_key: API_KEY_VARS.iter().any(|k| shellenv::has_var(k)),
+                            had_activity: r.activity,
+                            aborting: r.aborting.is_some(),
+                            has_native_id: native.is_some(),
+                            resume_retried,
+                            elapsed,
+                            early_resume_failures,
+                            consecutive_early_crashes,
+                            process_exited: false,
+                        }) {
+                            ExitAction::CredentialFallback => {
+                                shared.meta.lock().unwrap().use_login = true;
+                                mgr.claude_use_login.store(true, Ordering::SeqCst);
+                                let _ = config::write_private(&config::home().join("state.json"), json!({"claude_use_login": true}).to_string().as_bytes());
+                                emit!(AgentEvent::Retrying { message: "API key rejected; retrying with the CLI's own login".into() });
+                                stop_driver!();
+                                queue.push_front((r.turn_id, r.prompt));
+                                continue;
+                            }
+                            ExitAction::ResetBadNativeId { reason } => {
+                                resume_retried = true;
+                                early_resume_failures = 0;
+                                shared.meta.lock().unwrap().native_id = None;
+                                crate::daemon_log::warn("session", format!("resetting bad native_id: agent={agent} reason={reason}"));
+                                emit!(AgentEvent::Error { message: "the previous conversation could not be resumed; starting a new one".into() });
+                                stop_driver!();
+                                queue.push_front((r.turn_id, r.prompt));
+                                continue;
+                            }
+                            ExitAction::CircuitBreak | ExitAction::Finish => {}
                         }
                         let (outcome, error) = if r.aborting.is_some() { ("aborted".to_string(), None) } else { (outcome, error) };
                         let error = match (&outcome[..], error) {
@@ -1473,6 +1763,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                     DriverMsg::Exited(reason) => {
                         driver = None;
                         permit = None;
+                        running_spec_hash = None;
                         let stopped = {
                             let mut m = shared.meta.lock().unwrap();
                             m.live = false;
@@ -1483,15 +1774,108 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         }
                         cancel_approvals(&mgr, &shared, &mut approvals, &mut questions);
                         if let Some(r) = current.take() {
-                            let (outcome, error) = if r.aborting.is_some() {
-                                ("aborted".to_string(), None)
-                            } else {
-                                let reason = reason.trim();
-                                ("failed".to_string(), Some(if reason.is_empty() { "agent process exited".to_string() } else { format!("agent process exited: {reason}") }))
+                            let elapsed = r.started.elapsed();
+                            let (agent, use_login, native) = {
+                                let m = shared.meta.lock().unwrap();
+                                (m.agent.clone(), m.use_login, m.native_id.clone())
                             };
-                            let t = timing(&r);
-                        emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, usage: None, timing: Some(t), text: None });
-                            save_history(&shared);
+                            let is_claude = agents::find_def(&mgr.cfg(), &agent).map(|d| d.protocol == Protocol::Claude).unwrap_or(false);
+                            let reason = reason.trim();
+                            let err_msg = if reason.is_empty() {
+                                "agent process exited".to_string()
+                            } else {
+                                format!("agent process exited: {reason}")
+                            };
+                            if r.aborting.is_none()
+                                && !r.activity
+                                && elapsed <= EARLY_CRASH_WINDOW
+                                && !is_non_resume_error(&err_msg)
+                            {
+                                consecutive_early_crashes = consecutive_early_crashes.saturating_add(1);
+                                if native.is_some() {
+                                    early_resume_failures = early_resume_failures.saturating_add(1);
+                                }
+                            } else if r.activity {
+                                consecutive_early_crashes = 0;
+                                early_resume_failures = 0;
+                                resume_retried = false;
+                            }
+                            let action = plan_exit(&ExitFacts {
+                                outcome: if r.aborting.is_some() { "aborted" } else { "failed" },
+                                error: &err_msg,
+                                is_claude,
+                                use_login,
+                                has_api_key: API_KEY_VARS.iter().any(|k| shellenv::has_var(k)),
+                                had_activity: r.activity,
+                                aborting: r.aborting.is_some(),
+                                has_native_id: native.is_some(),
+                                resume_retried,
+                                elapsed,
+                                early_resume_failures,
+                                consecutive_early_crashes,
+                                process_exited: true,
+                            });
+                            match action {
+                                ExitAction::CredentialFallback => {
+                                    shared.meta.lock().unwrap().use_login = true;
+                                    mgr.claude_use_login.store(true, Ordering::SeqCst);
+                                    let _ = config::write_private(&config::home().join("state.json"), json!({"claude_use_login": true}).to_string().as_bytes());
+                                    emit!(AgentEvent::Retrying { message: "API key rejected; retrying with the CLI's own login".into() });
+                                    queue.push_front((r.turn_id, r.prompt));
+                                    mgr.set_status(&shared, "suspended");
+                                    continue;
+                                }
+                                ExitAction::ResetBadNativeId { reason: reset_reason } => {
+                                    resume_retried = true;
+                                    early_resume_failures = 0;
+                                    shared.meta.lock().unwrap().native_id = None;
+                                    crate::daemon_log::warn("session", format!("resetting bad native_id after early exit: agent={agent} reason={reset_reason}"));
+                                    emit!(AgentEvent::Error {
+                                        message: "the agent exited repeatedly while resuming; starting a fresh conversation".into(),
+                                    });
+                                    mgr.persist();
+                                    queue.push_front((r.turn_id, r.prompt));
+                                    mgr.set_status(&shared, "suspended");
+                                    continue;
+                                }
+                                ExitAction::CircuitBreak => {
+                                    let cb_err = format!(
+                                        "{err_msg} (circuit breaker: {consecutive_early_crashes} consecutive early crashes without output)"
+                                    );
+                                    consecutive_early_crashes = 0;
+                                    circuit_until = Some(Instant::now() + EARLY_CRASH_WINDOW);
+                                    let t = timing(&r);
+                                    emit!(AgentEvent::TurnEnded {
+                                        turn_id: r.turn_id,
+                                        outcome: "failed".into(),
+                                        error: Some(cb_err.clone()),
+                                        usage: None,
+                                        timing: Some(t),
+                                        text: None,
+                                    });
+                                    for (queued_id, _) in queue.drain(..) {
+                                        emit!(AgentEvent::TurnEnded {
+                                            turn_id: queued_id,
+                                            outcome: "failed".into(),
+                                            error: Some(cb_err.clone()),
+                                            usage: None,
+                                            timing: None,
+                                            text: None,
+                                        });
+                                    }
+                                    save_history(&shared);
+                                }
+                                ExitAction::Finish => {
+                                    let (outcome, error) = if r.aborting.is_some() {
+                                        ("aborted".to_string(), None)
+                                    } else {
+                                        ("failed".to_string(), Some(err_msg))
+                                    };
+                                    let t = timing(&r);
+                                    emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, usage: None, timing: Some(t), text: None });
+                                    save_history(&shared);
+                                }
+                            }
                         }
                         mgr.set_status(&shared, "suspended");
                     }
@@ -1554,6 +1938,56 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
             }
         }
 
+        // Reconcile config drift on idle: if model / effort / access / env
+        // changed while a turn was running, restart the live driver so it
+        // converges before running the next turn.
+        if current.is_none() && driver.is_some() {
+            let cfg = mgr.cfg();
+            let desired_hash = {
+                let m = shared.meta.lock().unwrap();
+                launch_spec_hash(&m, &cfg, mgr.claude_use_login.load(Ordering::SeqCst))
+            };
+            if running_spec_hash.as_deref() != Some(desired_hash.as_str()) {
+                let (sid, agent) = {
+                    let m = shared.meta.lock().unwrap();
+                    (m.id.clone(), m.agent.clone())
+                };
+                crate::daemon_log::info(
+                    "session",
+                    format!("reconciling launch spec drift: session={sid} agent={agent} desired={desired_hash}"),
+                );
+                stop_driver!();
+                if queue.is_empty() {
+                    mgr.set_status(&shared, "suspended");
+                }
+            }
+        }
+
+        // Circuit-breaker cooldown: fail queued turns fast without respawning a
+        // crashing CLI until the cooldown window elapses.
+        if let Some(until) = circuit_until {
+            if Instant::now() < until {
+                warm_requested = false;
+                if !queue.is_empty() {
+                    let secs = until.saturating_duration_since(Instant::now()).as_secs().max(1);
+                    let msg = format!("circuit breaker active after repeated early crashes; retry in {secs}s");
+                    for (queued_id, _) in queue.drain(..) {
+                        emit!(AgentEvent::TurnEnded {
+                            turn_id: queued_id,
+                            outcome: "failed".into(),
+                            error: Some(msg.clone()),
+                            usage: None,
+                            timing: None,
+                            text: None,
+                        });
+                    }
+                    save_history(&shared);
+                }
+            } else {
+                circuit_until = None;
+            }
+        }
+
         // Start the agent (for a queued turn, or a warm-up) and run turns.
         if driver.is_none() && (!queue.is_empty() && current.is_none() || warm_requested) {
             let for_turn = !queue.is_empty();
@@ -1574,10 +2008,12 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
             if permit.is_some() || for_turn {
                 generation = mgr.generation.fetch_add(1, Ordering::SeqCst);
                 let cfg = mgr.cfg();
-                let (spec, context_lost) = {
+                let claude_use_login = mgr.claude_use_login.load(Ordering::SeqCst);
+                let (spec, spec_hash, context_lost) = {
                     let m = shared.meta.lock().unwrap();
+                    let hash = launch_spec_hash(&m, &cfg, claude_use_login);
                     let spec = agents::find_def(&cfg, &m.agent).map(|def| SpawnSpec {
-                        strip_api_key: m.use_login || (def.protocol == Protocol::Claude && mgr.claude_use_login.load(Ordering::SeqCst)),
+                        strip_api_key: m.use_login || (def.protocol == Protocol::Claude && claude_use_login),
                         def,
                         cwd: m.cwd.clone(),
                         model: m.model.clone(),
@@ -1594,7 +2030,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         app_name: m.app_name.clone(),
                         agent_home: m.agent_home.clone(),
                     });
-                    (spec, m.ephemeral && m.native_id.is_some())
+                    (spec, hash, m.ephemeral && m.native_id.is_some())
                 };
                 if context_lost {
                     emit!(AgentEvent::Error { message: "ephemeral session: the agent restarted without its earlier context".into() });
@@ -1603,27 +2039,44 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                 let t0 = Instant::now();
                 let res = match spec {
                     Some(spec) => Driver::spawn(&spec, dtx.clone()).await,
-                    None => Err(anyhow!("agent is no longer configured")),
+                    None => Err(agents::SpawnError { error: anyhow!("agent is no longer configured"), open_steps: Vec::new() }),
                 };
                 match res {
-                    Ok(d) => {
+                    Ok((d, open_steps)) => {
                         driver = Some(d);
+                        running_spec_hash = Some(spec_hash);
                         shared.meta.lock().unwrap().live = true;
                         // Only a launch on the turn's path makes the turn cold.
                         launch_ms = for_turn.then(|| t0.elapsed().as_millis() as u64);
+                        launch_open_steps = for_turn.then_some(open_steps);
                         mgr.set_status(&shared, "idle");
                     }
                     Err(e) => {
                         permit = None;
+                        running_spec_hash = None;
+                        let failed_timing = (!e.open_steps.is_empty()).then(|| {
+                            json!({
+                                "warm": false,
+                                "launch_ms": t0.elapsed().as_millis() as u64,
+                                "open_steps": e.open_steps,
+                            })
+                        });
                         if let Some((turn_id, _)) = queue.pop_front() {
-                            emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(format!("{e:#}")), usage: None, timing: None, text: None });
+                            emit!(AgentEvent::TurnEnded {
+                                turn_id,
+                                outcome: "failed".into(),
+                                error: Some(format!("{:#}", e.error)),
+                                usage: None,
+                                timing: failed_timing,
+                                text: None,
+                            });
                         } else {
                             let (sid, agent) = {
                                 let m = shared.meta.lock().unwrap();
                                 (m.id.clone(), m.agent.clone())
                             };
-                            crate::daemon_log::error("session", format!("start failed: session={sid} agent={agent} error={e:#}"));
-                            emit!(AgentEvent::Error { message: format!("warm-up failed: {e:#}") });
+                            crate::daemon_log::error("session", format!("start failed: session={sid} agent={agent} error={:#}", e.error));
+                            emit!(AgentEvent::Error { message: format!("warm-up failed: {:#}", e.error) });
                         }
                         save_history(&shared);
                         mgr.set_status(&shared, "suspended");
@@ -1641,6 +2094,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
             mgr.set_status(&shared, "running");
             let now = Instant::now();
             let cold = launch_ms.take();
+            let steps = launch_open_steps.take();
             match d.prompt(&text).await {
                 Ok(()) => {
                     current = Some(Running {
@@ -1650,6 +2104,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         first_event_ms: None,
                         first_text_ms: None,
                         launch_ms: cold,
+                        open_steps: steps,
                         warm: cold.is_none(),
                         retrying: false,
                         activity: false,
@@ -1672,7 +2127,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
 }
 
 fn should_auto_decline_question(origin: &str, access: &str) -> bool {
-    origin != "local" && access == "full"
+    origin != "local" && matches!(access, "full" | "auto")
 }
 
 fn cancel_approvals(
@@ -1703,13 +2158,19 @@ fn final_text(outcome: &str, reported: Option<String>, streamed: &str) -> Option
 }
 
 fn timing(r: &Running) -> Value {
-    json!({
+    let mut v = json!({
         "warm": r.warm,
         "launch_ms": r.launch_ms,
         "first_event_ms": r.first_event_ms,
         "first_text_ms": r.first_text_ms,
         "total_ms": r.started.elapsed().as_millis() as u64,
-    })
+    });
+    if let Some(steps) = &r.open_steps {
+        if !steps.is_empty() {
+            v["open_steps"] = json!(steps);
+        }
+    }
+    v
 }
 
 #[cfg(test)]
@@ -1814,8 +2275,146 @@ mod tests {
     #[test]
     fn headless_remote_full_access_auto_declines_questions() {
         assert!(should_auto_decline_question("https://sumus.ai/api/sumus-host/w/ws1", "full"));
+        assert!(should_auto_decline_question("https://sumus.ai/api/sumus-host/w/ws1", "auto"));
         assert!(!should_auto_decline_question("local", "full"));
         assert!(!should_auto_decline_question("https://sumus.ai/api/sumus-host/w/ws1", "ask"));
         assert!(!should_auto_decline_question("https://sumus.ai/api/sumus-host/w/ws1", "edit"));
+    }
+
+    #[test]
+    fn launch_spec_hash_detects_config_drift() {
+        let cfg = Config::default();
+        let mut m = meta("local", "idle");
+        let h1 = launch_spec_hash(&m, &cfg, false);
+        assert_eq!(h1, launch_spec_hash(&m, &cfg, false));
+        m.model = Some("claude-sonnet-4-6".into());
+        let h2 = launch_spec_hash(&m, &cfg, false);
+        assert_ne!(h1, h2);
+        m.effort = Some("high".into());
+        let h3 = launch_spec_hash(&m, &cfg, false);
+        assert_ne!(h2, h3);
+        m.access = "auto".into();
+        let h4 = launch_spec_hash(&m, &cfg, false);
+        assert_ne!(h3, h4);
+        assert_ne!(h4, launch_spec_hash(&m, &cfg, true));
+    }
+
+    #[test]
+    fn plan_exit_handles_credential_fallback_bad_resume_and_circuit_breaker() {
+        let base = ExitFacts {
+            outcome: "failed",
+            error: "agent process exited",
+            is_claude: false,
+            use_login: false,
+            has_api_key: false,
+            had_activity: false,
+            aborting: false,
+            has_native_id: true,
+            resume_retried: false,
+            elapsed: Duration::from_secs(2),
+            early_resume_failures: 0,
+            consecutive_early_crashes: 1,
+            process_exited: true,
+        };
+        assert_eq!(plan_exit(&base), ExitAction::Finish);
+        assert_eq!(
+            plan_exit(&ExitFacts { is_claude: true, has_api_key: true, error: "Credit balance is too low", ..base.clone() }),
+            ExitAction::CredentialFallback
+        );
+        assert_eq!(
+            plan_exit(&ExitFacts { error: "No conversation found with session ID abc", ..base.clone() }),
+            ExitAction::ResetBadNativeId { reason: "missing_session_id" }
+        );
+        assert_eq!(
+            plan_exit(&ExitFacts { early_resume_failures: EARLY_RESUME_RESET_THRESHOLD, ..base.clone() }),
+            ExitAction::ResetBadNativeId { reason: "repeated_early_resume_crash" }
+        );
+        assert_eq!(
+            plan_exit(&ExitFacts {
+                resume_retried: true,
+                early_resume_failures: 3,
+                consecutive_early_crashes: EARLY_CRASH_CIRCUIT_THRESHOLD,
+                ..base.clone()
+            }),
+            ExitAction::CircuitBreak
+        );
+        // External auth / rate-limit / network / model errors never reset native_id
+        // or trip the early-crash circuit breaker, even after repeated failures.
+        for external in [
+            "HTTP 401 Unauthorized: token expired",
+            "429 Too Many Requests: rate limit exceeded",
+            "network error: ECONNRESET while connecting",
+            "model_not_found: requested model does not exist",
+        ] {
+            assert_eq!(
+                plan_exit(&ExitFacts {
+                    error: external,
+                    early_resume_failures: 5,
+                    consecutive_early_crashes: 5,
+                    ..base.clone()
+                }),
+                ExitAction::Finish,
+                "must preserve native_id on external error: {external}"
+            );
+        }
+        // Non-exit TurnDone failures do not trigger repeated_early_resume_crash.
+        assert_eq!(
+            plan_exit(&ExitFacts {
+                process_exited: false,
+                early_resume_failures: 5,
+                consecutive_early_crashes: 5,
+                ..base.clone()
+            }),
+            ExitAction::Finish
+        );
+        assert_eq!(
+            plan_exit(&ExitFacts { had_activity: true, early_resume_failures: 5, consecutive_early_crashes: 5, ..base.clone() }),
+            ExitAction::Finish
+        );
+        assert_eq!(
+            plan_exit(&ExitFacts { aborting: true, early_resume_failures: 5, consecutive_early_crashes: 5, ..base }),
+            ExitAction::Finish
+        );
+    }
+
+    #[test]
+    fn auto_access_resolves_permissions_non_interactively_within_workspace() {
+        let cwd = std::env::temp_dir().join(format!("agl-auto-perm-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&cwd).unwrap();
+
+        // Workspace edits and normal commands auto-allow without hanging in waiting.
+        assert_eq!(
+            permission_policy("auto", false, "Write", &json!({"file_path": "src/main.rs"}), &cwd),
+            Some((Decision::Allow, "policy"))
+        );
+        assert_eq!(
+            permission_policy("auto", false, "Bash", &json!({"command": "cargo test"}), &cwd),
+            Some((Decision::Allow, "policy"))
+        );
+        assert_eq!(
+            permission_policy("auto", false, "mcp__docs__search", &json!({"q": "rust"}), &cwd),
+            Some((Decision::Allow, "policy"))
+        );
+
+        // Out-of-workspace writes, .git writes, and dangerous commands are denied immediately.
+        assert_eq!(
+            permission_policy("auto", false, "Edit", &json!({"file_path": "../outside.txt"}), &cwd),
+            Some((Decision::Deny, "policy"))
+        );
+        assert_eq!(
+            permission_policy("auto", false, "Write", &json!({"file_path": ".git/config"}), &cwd),
+            Some((Decision::Deny, "policy"))
+        );
+        assert_eq!(
+            permission_policy("auto", false, "Bash", &json!({"command": "sudo rm -rf /tmp/x"}), &cwd),
+            Some((Decision::Deny, "policy"))
+        );
+
+        // Interactive modes still wait for approval when allow_session is false.
+        assert_eq!(permission_policy("edit", false, "Bash", &json!({"command": "ls"}), &cwd), None);
+        assert_eq!(permission_policy("ask", false, "Write", &json!({"file_path": "a.txt"}), &cwd), None);
+        assert_eq!(permission_policy("read_only", false, "Write", &json!({"file_path": "a.txt"}), &cwd), Some((Decision::Deny, "policy")));
+
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

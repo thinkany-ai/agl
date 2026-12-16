@@ -150,6 +150,13 @@ fn thread_params(spec: &SpawnSpec) -> Value {
             "danger-full-access",
             json!({"granular": {"sandbox_approval": false, "rules": false, "skill_approval": false, "request_permissions": false, "mcp_elicitations": true}}),
         ),
+        // Workspace-scoped unattended mode: writes stay inside cwd (and Codex's
+        // workspace-write sandbox protects .git / out-of-tree paths) without
+        // stalling headless sessions on interactive approval prompts.
+        "auto" => (
+            "workspace-write",
+            json!({"granular": {"sandbox_approval": false, "rules": false, "skill_approval": false, "request_permissions": false, "mcp_elicitations": false}}),
+        ),
         "read_only" => ("read-only", json!("never")),
         "edit" => ("workspace-write", json!("on-request")),
         _ => ("workspace-write", json!("untrusted")),
@@ -197,8 +204,10 @@ async fn handshake(peer: &Peer) -> Result<()> {
 }
 
 impl CodexDriver {
-    pub async fn spawn(bin: &Path, spec: &SpawnSpec, tx: DriverTx) -> Result<Self> {
-        let mut child = app_server(bin, spec).spawn().with_context(|| format!("spawn {}", bin.display()))?;
+    pub(super) async fn spawn(bin: &Path, spec: &SpawnSpec, tx: DriverTx, tracker: &mut super::OpenTracker) -> Result<Self> {
+        let mut child = tracker.record_sync("spawn", || {
+            app_server(bin, spec).spawn().with_context(|| format!("spawn {}", bin.display()))
+        })?;
         if let Some(pid) = child.id() {
             track(pid);
         }
@@ -244,7 +253,7 @@ impl CodexDriver {
         }
 
         let mut d = CodexDriver { child, peer, state, approvals, questions, thread_id: String::new() };
-        let res = match d.open(spec).await {
+        let res = match d.open(spec, tracker).await {
             Ok(r) => r,
             Err(e) => {
                 kill_tree(&mut d.child).await;
@@ -259,39 +268,47 @@ impl CodexDriver {
         Ok(d)
     }
 
-    async fn open(&mut self, spec: &SpawnSpec) -> Result<Value> {
-        handshake(&self.peer).await?;
+    async fn open(&mut self, spec: &SpawnSpec, tracker: &mut super::OpenTracker) -> Result<Value> {
+        tracker.record("initialize", handshake(&self.peer)).await?;
         let mut params = thread_params(spec);
         if let Some(id) = &spec.resume {
             params["threadId"] = json!(id);
             params["excludeTurns"] = json!(true);
-            // A just-killed predecessor may still hold the thread briefly.
-            let mut attempt = 0;
-            loop {
-                match self.peer.request("thread/resume", params.clone(), ACK).await {
-                    Ok(r) => {
-                        if r["thread"]["id"].as_str() != Some(id) {
-                            bail!("codex resumed a different thread than {id}");
+            return tracker
+                .record("resume", async {
+                    // A just-killed predecessor may still hold the thread briefly.
+                    let mut attempt = 0;
+                    loop {
+                        match self.peer.request("thread/resume", params.clone(), ACK).await {
+                            Ok(r) => {
+                                if r["thread"]["id"].as_str() != Some(id) {
+                                    bail!("codex resumed a different thread than {id}");
+                                }
+                                return Ok(r);
+                            }
+                            Err(e) if e.to_string().contains("active writer") && attempt < 3 => {
+                                attempt += 1;
+                                tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
+                            }
+                            Err(e) => return Err(e.context(format!("resume codex thread {id}"))),
                         }
-                        return Ok(r);
                     }
-                    Err(e) if e.to_string().contains("active writer") && attempt < 3 => {
-                        attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(500 * attempt)).await;
-                    }
-                    Err(e) => return Err(e.context(format!("resume codex thread {id}"))),
-                }
-            }
+                })
+                .await;
         }
         if spec.ephemeral {
             // No rollout on disk; the thread cannot be resumed later.
             params["ephemeral"] = json!(true);
         }
-        let r = self.peer.request("thread/start", params, ACK).await?;
-        if r["thread"]["id"].as_str().is_none() {
-            bail!("codex returned no thread id");
-        }
-        Ok(r)
+        tracker
+            .record("thread_start", async {
+                let r = self.peer.request("thread/start", params, ACK).await?;
+                if r["thread"]["id"].as_str().is_none() {
+                    bail!("codex returned no thread id");
+                }
+                Ok(r)
+            })
+            .await
     }
 
     pub async fn prompt(&mut self, text: &str) -> Result<()> {
@@ -856,6 +873,16 @@ standalone_web_search                    under development  false\n";
             spec.access = access.into();
             let p = thread_params(&spec);
             assert_eq!((p["sandbox"].as_str(), p["approvalPolicy"].as_str()), (Some(sandbox), Some(policy)), "{access}");
+        }
+        // auto: workspace-write sandbox with non-interactive approval policy.
+        spec.access = "auto".into();
+        let p = thread_params(&spec);
+        assert_eq!(p["sandbox"], "workspace-write");
+        assert_eq!(p["config"]["sandbox_workspace_write.network_access"], true);
+        let g = &p["approvalPolicy"]["granular"];
+        assert_eq!(g["mcp_elicitations"], false);
+        for k in ["sandbox_approval", "rules", "skill_approval", "request_permissions"] {
+            assert_eq!(g[k], false, "{k}");
         }
         // full: nothing is asked, except Computer Use's app confirmations,
         // which the session's policy then answers itself.
