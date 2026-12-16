@@ -608,12 +608,14 @@ enum SendFailure {
 /// `IMAGE_TOOL` pattern: `image.?(gen|edit)` or `(generate|edit).?image`).
 fn is_image_tool_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
     let matches_pair = |first: &str, second: &str| {
         lower.match_indices(first).any(|(idx, _)| {
             let after = idx + first.len();
             lower[after..].starts_with(second)
-                || (after < bytes.len() && lower[after + 1..].starts_with(second))
+                || lower[after..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| lower[after + c.len_utf8()..].starts_with(second))
         })
     };
     matches_pair("image", "gen")
@@ -1266,5 +1268,11 @@ mod tests {
         assert_eq!(output, "saved to /tmp/fox.png");
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].data, "BBBB");
+
+        // Multi-byte UTF-8 characters after keywords must never panic.
+        assert!(!is_image_tool_name("image生成"));
+        assert!(is_image_tool_name("edit—image"));
+        assert!(is_image_tool_name("generate—image"));
+        assert!(is_image_tool_name("image_gen"));
     }
 }

@@ -1132,11 +1132,21 @@ pub(crate) fn untrack(pid: u32) {
     let _ = std::fs::remove_file(pid_dir().join(pid.to_string()));
 }
 
+struct OrphanVictim {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pid: u32,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    saved: String,
+    path: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    tree: Vec<(u32, String)>,
+}
+
 /// Kill agent process groups (and escaped descendants) left by a daemon that
 /// did not exit cleanly: SIGTERM first with a brief grace window, then SIGKILL.
 pub fn reap_orphans() -> usize {
     let Ok(rd) = std::fs::read_dir(pid_dir()) else { return 0 };
-    let mut victims: Vec<(u32, String, PathBuf, Vec<u32>)> = Vec::new();
+    let mut victims: Vec<OrphanVictim> = Vec::new();
     for e in rd.flatten() {
         let path = e.path();
         let pid: Option<u32> = path.file_name().and_then(|f| f.to_str()).and_then(|f| f.parse().ok());
@@ -1144,10 +1154,13 @@ pub fn reap_orphans() -> usize {
             let saved = saved.trim().to_string();
             if fingerprint(pid).as_deref() == Some(saved.as_str()) {
                 #[cfg(unix)]
-                let tree = descendants(pid);
+                let tree: Vec<(u32, String)> = descendants(pid)
+                    .into_iter()
+                    .filter_map(|child| fingerprint(child).map(|fp| (child, fp)))
+                    .collect();
                 #[cfg(not(unix))]
-                let tree = Vec::new();
-                victims.push((pid, saved, path, tree));
+                let tree: Vec<(u32, String)> = Vec::new();
+                victims.push(OrphanVictim { pid, saved, path, tree });
                 continue;
             }
         }
@@ -1158,40 +1171,47 @@ pub fn reap_orphans() -> usize {
     }
     #[cfg(unix)]
     {
-        for (pid, _, _, tree) in &victims {
+        for v in &victims {
             unsafe {
-                libc::kill(-(*pid as i32), libc::SIGTERM);
-                for child in tree {
-                    libc::kill(*child as i32, libc::SIGTERM);
+                libc::kill(-(v.pid as i32), libc::SIGTERM);
+                for (child, child_fp) in &v.tree {
+                    if fingerprint(*child).as_deref() == Some(child_fp.as_str()) {
+                        libc::kill(*child as i32, libc::SIGTERM);
+                    }
                 }
             }
         }
         let deadline = std::time::Instant::now() + Duration::from_millis(300);
         while std::time::Instant::now() < deadline {
-            let any_alive = victims
-                .iter()
-                .any(|(pid, saved, _, _)| fingerprint(*pid).as_deref() == Some(saved.as_str()));
+            let any_alive = victims.iter().any(|v| {
+                fingerprint(v.pid).as_deref() == Some(v.saved.as_str())
+                    || v.tree
+                        .iter()
+                        .any(|(child, child_fp)| fingerprint(*child).as_deref() == Some(child_fp.as_str()))
+            });
             if !any_alive {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        for (pid, saved, _, tree) in &victims {
-            if fingerprint(*pid).as_deref() == Some(saved.as_str()) {
+        for v in &victims {
+            if fingerprint(v.pid).as_deref() == Some(v.saved.as_str()) {
                 unsafe {
-                    libc::kill(-(*pid as i32), libc::SIGKILL);
+                    libc::kill(-(v.pid as i32), libc::SIGKILL);
                 }
             }
-            for child in tree {
-                unsafe {
-                    libc::kill(*child as i32, libc::SIGKILL);
+            for (child, child_fp) in &v.tree {
+                if fingerprint(*child).as_deref() == Some(child_fp.as_str()) {
+                    unsafe {
+                        libc::kill(*child as i32, libc::SIGKILL);
+                    }
                 }
             }
         }
     }
     let n = victims.len();
-    for (_, _, path, _) in victims {
-        let _ = std::fs::remove_file(path);
+    for v in victims {
+        let _ = std::fs::remove_file(v.path);
     }
     n
 }
