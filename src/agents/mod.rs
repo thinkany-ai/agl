@@ -193,6 +193,10 @@ pub fn find_binary(d: &AgentDef) -> Option<PathBuf> {
     if let Ok(p) = std::env::var(&env_key) {
         return Some(PathBuf::from(p));
     }
+    if needs_claude_binary_verification(d) {
+        let candidates: Vec<PathBuf> = d.commands.iter().flat_map(|c| shellenv::which_all(c)).collect();
+        return select_claude_binary(&candidates);
+    }
     if let Some(p) = d.commands.iter().find_map(|c| shellenv::which(c)) {
         return Some(p);
     }
@@ -208,6 +212,122 @@ pub fn find_binary(d: &AgentDef) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn needs_claude_binary_verification(d: &AgentDef) -> bool {
+    d.id == "claude" && d.protocol == Protocol::Claude && d.commands.len() == 1 && d.commands[0] == "claude"
+}
+
+fn select_claude_binary(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut fallback = None;
+    for candidate in candidates {
+        match check_claude_binary(candidate) {
+            ClaudeBinaryCheck::Verified => return Some(candidate.clone()),
+            ClaudeBinaryCheck::Unrecognized(ver) => {
+                crate::daemon_log::warn(
+                    "agents",
+                    format!(
+                        "find_binary: skipping unrecognized claude binary path={} version={:?}",
+                        candidate.display(),
+                        ver
+                    ),
+                );
+            }
+            ClaudeBinaryCheck::ProbeFailed(err) => {
+                crate::daemon_log::warn(
+                    "agents",
+                    format!("find_binary: claude version probe failed path={} error={err}", candidate.display()),
+                );
+                fallback.get_or_insert_with(|| candidate.clone());
+            }
+        }
+    }
+    fallback
+}
+
+async fn find_binary_async(d: &AgentDef) -> Option<PathBuf> {
+    let d = d.clone();
+    tokio::task::spawn_blocking(move || find_binary(&d)).await.ok().flatten()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClaudeBinaryCheck {
+    Verified,
+    Unrecognized(String),
+    ProbeFailed(String),
+}
+
+fn probe_version_sync(bin: &Path, timeout: Duration) -> Result<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    shellenv::apply_std(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("spawn failed: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("timed out after {}s", timeout.as_secs());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                bail!("wait failed: {e}");
+            }
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| anyhow::anyhow!("read output failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(512)]).trim().to_string();
+        if stderr.is_empty() {
+            bail!("exited with {}", out.status);
+        }
+        bail!("exited with {}: {stderr}", out.status);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(4096)]);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(160).collect())
+        .ok_or_else(|| anyhow::anyhow!("empty --version output"))
+}
+
+fn check_claude_binary(bin: &Path) -> ClaudeBinaryCheck {
+    type CacheKey = (PathBuf, Option<std::time::SystemTime>, u64);
+    type CacheVal = (ClaudeBinaryCheck, std::time::Instant);
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<CacheKey, CacheVal>>> = OnceLock::new();
+    const PROBE_FAILURE_TTL: Duration = Duration::from_secs(10);
+
+    let meta = std::fs::metadata(bin).ok();
+    let key: CacheKey = (
+        bin.to_path_buf(),
+        meta.as_ref().and_then(|m| m.modified().ok()),
+        meta.as_ref().map_or(0, |m| m.len()),
+    );
+    let cache = CACHE.get_or_init(Default::default);
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((result, stored_at)) = guard.get(&key) {
+            let expired = matches!(result, ClaudeBinaryCheck::ProbeFailed(_))
+                && stored_at.elapsed() >= PROBE_FAILURE_TTL;
+            if !expired {
+                return result.clone();
+            }
+        }
+    }
+    let result = match probe_version_sync(bin, Duration::from_secs(3)) {
+        Ok(ver) if is_expected_binary("claude", true, &ver) => ClaudeBinaryCheck::Verified,
+        Ok(ver) => ClaudeBinaryCheck::Unrecognized(ver),
+        Err(e) => ClaudeBinaryCheck::ProbeFailed(e.to_string()),
+    };
+    cache.lock().unwrap().insert(key, (result.clone(), std::time::Instant::now()));
+    result
 }
 
 /// The Codex CLI inside a desktop app's `Contents/Resources`: the
@@ -409,7 +529,7 @@ pub enum Driver {
 
 impl Driver {
     pub async fn spawn(spec: &SpawnSpec, tx: DriverTx) -> Result<Driver> {
-        let Some(bin) = find_binary(&spec.def) else {
+        let Some(bin) = find_binary_async(&spec.def).await else {
             bail!("agent `{}` is not installed (looked for {} on PATH)", spec.def.id, spec.def.commands.join(", "));
         };
         Ok(match spec.def.protocol {
@@ -490,13 +610,34 @@ pub async fn detect(cfg: &Config, check_updates: bool) -> Vec<AgentInfo> {
         let builtin = !custom.contains(&d.id);
         let icon = icons::for_agent(&d.id, custom_icons.get(&d.id).and_then(|i| i.as_deref()));
         async move {
-            let path = find_binary(&d);
-            let (version, latest_version, capabilities) = match &path {
+            let mut path = find_binary_async(&d).await;
+            let version = match &path {
+                Some(p) => match version_checked(p).await {
+                    Ok(v) if is_expected_binary(&d.id, builtin, &v) => Some(v),
+                    Ok(v) => {
+                        crate::daemon_log::warn(
+                            "agents",
+                            format!("detect: ignoring unrecognized binary for {}: path={} version={:?}", d.id, p.display(), v),
+                        );
+                        path = None;
+                        None
+                    }
+                    Err(e) => {
+                        crate::daemon_log::warn(
+                            "agents",
+                            format!("detect: version probe failed for {}: path={} error={e:#}", d.id, p.display()),
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            let (latest_version, capabilities) = match &path {
                 Some(p) => {
                     let latest = async { if check_updates && builtin { install::latest_version(&d.id).await } else { None } };
-                    tokio::join!(version_of(p), latest, capabilities_of(d.protocol, p, builtin))
+                    tokio::join!(latest, capabilities_of(d.protocol, p, builtin))
                 }
-                None => (None, None, Vec::new()),
+                None => (None, Vec::new()),
             };
             let desktop_app = builtin.then(|| install::desktop_app(&d.id)).flatten();
             let status = if path.is_some() {
@@ -551,9 +692,30 @@ async fn capabilities_of(protocol: Protocol, bin: &std::path::Path, builtin: boo
     }
 }
 
+/// Verify that a discovered built-in binary identifies itself as the expected
+/// CLI (e.g. a stray `claude` script or symlink on PATH that does not report
+/// `Claude Code` must not be treated as a working Claude Code install).
+fn is_expected_binary(id: &str, builtin: bool, version_line: &str) -> bool {
+    if !builtin {
+        return true;
+    }
+    match id {
+        "claude" => version_line.to_ascii_lowercase().contains("claude code"),
+        _ => true,
+    }
+}
+
+async fn version_checked(p: &std::path::Path) -> Result<String> {
+    let out = run_capture_checked(p, &["--version"], Duration::from_secs(8)).await?;
+    out.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(160).collect())
+        .ok_or_else(|| anyhow::anyhow!("`{} --version` produced no output", p.display()))
+}
+
 async fn version_of(p: &std::path::Path) -> Option<String> {
-    let out = run_capture(p, &["--version"], Duration::from_secs(8)).await?;
-    out.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(160).collect())
+    version_checked(p).await.ok()
 }
 
 /// Run a short command with the agent environment; stdout if it succeeded.
@@ -611,7 +773,7 @@ pub async fn list_models(cfg: &Config, id: &str) -> Result<Value> {
 pub async fn list_models_with_options(cfg: &Config, id: &str, force: bool) -> Result<Value> {
     let res = async {
         let Some(d) = find_def(cfg, id) else { bail!("unknown agent `{id}`") };
-        let Some(bin) = find_binary(&d) else {
+        let Some(bin) = find_binary_async(&d).await else {
             models_cache::remove(id);
             bail!("agent `{id}` is not installed");
         };
@@ -1048,7 +1210,32 @@ fn fingerprint(pid: u32) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Linux OOM-killer preference for agent child processes: raise `oom_score_adj`
+/// so a runaway CLI or tool child is reaped before the daemon itself.
+#[cfg(any(target_os = "linux", test))]
+const RUNTIME_OOM_SCORE_ADJ: i32 = 500;
+
+#[cfg(any(target_os = "linux", test))]
+fn raise_oom_score_adj_at(path: &Path, target: i32) -> bool {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if raw.trim().parse::<i32>().is_ok_and(|cur| cur >= target) {
+            return true;
+        }
+    }
+    std::fs::write(path, target.to_string()).is_ok()
+}
+
+fn raise_oom_score_adj(pid: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = raise_oom_score_adj_at(&PathBuf::from(format!("/proc/{pid}/oom_score_adj")), RUNTIME_OOM_SCORE_ADJ);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+}
+
 pub(crate) fn track(pid: u32) {
+    raise_oom_score_adj(pid);
     if cfg!(windows) {
         return;
     }
@@ -1062,23 +1249,86 @@ pub(crate) fn untrack(pid: u32) {
     let _ = std::fs::remove_file(pid_dir().join(pid.to_string()));
 }
 
-/// Kill agent process groups left by a daemon that did not exit cleanly.
+struct OrphanVictim {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pid: u32,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    saved: String,
+    path: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    tree: Vec<(u32, String)>,
+}
+
+/// Kill agent process groups (and escaped descendants) left by a daemon that
+/// did not exit cleanly: SIGTERM first with a brief grace window, then SIGKILL.
 pub fn reap_orphans() -> usize {
     let Ok(rd) = std::fs::read_dir(pid_dir()) else { return 0 };
-    let mut n = 0;
+    let mut victims: Vec<OrphanVictim> = Vec::new();
     for e in rd.flatten() {
         let path = e.path();
         let pid: Option<u32> = path.file_name().and_then(|f| f.to_str()).and_then(|f| f.parse().ok());
         if let (Some(pid), Ok(saved)) = (pid, std::fs::read_to_string(&path)) {
-            if fingerprint(pid).as_deref() == Some(saved.trim()) {
+            let saved = saved.trim().to_string();
+            if fingerprint(pid).as_deref() == Some(saved.as_str()) {
                 #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
-                n += 1;
+                let tree: Vec<(u32, String)> = descendants(pid)
+                    .into_iter()
+                    .filter_map(|child| fingerprint(child).map(|fp| (child, fp)))
+                    .collect();
+                #[cfg(not(unix))]
+                let tree: Vec<(u32, String)> = Vec::new();
+                victims.push(OrphanVictim { pid, saved, path, tree });
+                continue;
             }
         }
         let _ = std::fs::remove_file(path);
+    }
+    if victims.is_empty() {
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        for v in &victims {
+            unsafe {
+                libc::kill(-(v.pid as i32), libc::SIGTERM);
+                for (child, child_fp) in &v.tree {
+                    if fingerprint(*child).as_deref() == Some(child_fp.as_str()) {
+                        libc::kill(*child as i32, libc::SIGTERM);
+                    }
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            let any_alive = victims.iter().any(|v| {
+                fingerprint(v.pid).as_deref() == Some(v.saved.as_str())
+                    || v.tree
+                        .iter()
+                        .any(|(child, child_fp)| fingerprint(*child).as_deref() == Some(child_fp.as_str()))
+            });
+            if !any_alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for v in &victims {
+            if fingerprint(v.pid).as_deref() == Some(v.saved.as_str()) {
+                unsafe {
+                    libc::kill(-(v.pid as i32), libc::SIGKILL);
+                }
+            }
+            for (child, child_fp) in &v.tree {
+                if fingerprint(*child).as_deref() == Some(child_fp.as_str()) {
+                    unsafe {
+                        libc::kill(*child as i32, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let n = victims.len();
+    for v in victims {
+        let _ = std::fs::remove_file(v.path);
     }
     n
 }
@@ -1194,6 +1444,57 @@ mod reap_tests {
         let status = child.wait().unwrap();
         assert!(!status.success(), "the orphan was killed");
         assert_eq!(reap_orphans(), 0, "records are consumed");
+    }
+
+    #[test]
+    fn oom_score_adj_raises_without_lowering() {
+        let dir = std::env::temp_dir().join(format!("agl-oom-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oom_score_adj");
+        std::fs::write(&path, "0\n").unwrap();
+        assert!(raise_oom_score_adj_at(&path, RUNTIME_OOM_SCORE_ADJ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "500");
+
+        // Already higher than target: leave untouched.
+        std::fs::write(&path, "800\n").unwrap();
+        assert!(raise_oom_score_adj_at(&path, RUNTIME_OOM_SCORE_ADJ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "800");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifies_builtin_claude_binary_identity() {
+        assert!(is_expected_binary("claude", true, "2.1.332 (Claude Code)"));
+        assert!(!is_expected_binary("claude", true, "v22.14.0"));
+        assert!(!is_expected_binary("claude", true, "usage: claude [options]"));
+        // Custom override in `custom_agents` is not gated.
+        assert!(is_expected_binary("claude", false, "custom-wrapper 1.0"));
+        assert!(is_expected_binary("codex", true, "codex-cli 0.165.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_binary_skips_unrecognized_claude_and_selects_real_one() {
+        use std::os::unix::fs::PermissionsExt;
+        std::env::set_var("AGL_NO_LOGIN_SHELL", "1");
+        let root = std::env::temp_dir().join(format!("agl-claude-find-{}", uuid::Uuid::new_v4().simple()));
+        let fake_dir = root.join("first");
+        let real_dir = root.join("second");
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+
+        let fake_bin = fake_dir.join("claude");
+        std::fs::write(&fake_bin, "#!/bin/sh\necho 'unrelated-tool 1.0.0'\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let real_bin = real_dir.join("claude");
+        std::fs::write(&real_bin, "#!/bin/sh\necho '2.1.332 (Claude Code)'\n").unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(select_claude_binary(&[fake_bin.clone(), real_bin.clone()]), Some(real_bin));
+        assert_eq!(select_claude_binary(&[fake_bin]), None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

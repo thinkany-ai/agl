@@ -24,6 +24,20 @@ use crate::protocol::{now_ms, AgentEvent, BackgroundTask, QuestionItem, Question
 /// without asking, `--permission-mode dontAsk`).
 const READ_ONLY_TOOLS: &str = "Read,Grep,Glob,LS,WebSearch,WebFetch,TodoWrite,NotebookRead";
 
+/// Built-in interactive/host-escaping Claude Code tools that cannot be served
+/// in headless `full` access (plan-mode prompts, background cron wakeups,
+/// claude.ai Artifact publishing, feedback uploads).
+const HEADLESS_DISALLOWED_TOOLS: &str = "EnterPlanMode,ExitPlanMode,ScheduleWakeup,CronCreate,CronList,CronDelete,Artifact,ArtifactComments,ArtifactData,ArtifactCheck,SendFeedback";
+
+fn has_disallowed_tools_arg(extra_args: &[String]) -> bool {
+    extra_args.iter().any(|a| {
+        a == "--disallowed-tools"
+            || a == "--disallowedTools"
+            || a.starts_with("--disallowed-tools=")
+            || a.starts_with("--disallowedTools=")
+    })
+}
+
 pub struct ClaudeDriver {
     child: Child,
     stdin: Arc<AsyncMutex<ChildStdin>>,
@@ -140,6 +154,9 @@ impl ClaudeDriver {
         match spec.access.as_str() {
             "full" => {
                 cmd.arg("--dangerously-skip-permissions");
+                if !has_disallowed_tools_arg(&spec.extra_args) {
+                    cmd.args(["--disallowed-tools", HEADLESS_DISALLOWED_TOOLS]);
+                }
             }
             "read_only" => {
                 cmd.args(["--permission-mode", "dontAsk", "--allowedTools", READ_ONLY_TOOLS]);
@@ -678,5 +695,18 @@ mod tests {
         assert_eq!(qs[0].options.len(), 2);
         assert!(qs[0].options[0].recommended);
         assert!(!qs[0].options[1].recommended);
+    }
+
+    #[test]
+    fn headless_disallowed_tools_respects_user_override() {
+        assert!(!has_disallowed_tools_arg(&[]));
+        assert!(!has_disallowed_tools_arg(&["--max-turns".into(), "5".into()]));
+        assert!(has_disallowed_tools_arg(&["--disallowed-tools".into(), "Bash".into()]));
+        assert!(has_disallowed_tools_arg(&["--disallowed-tools=Bash".into()]));
+        assert!(has_disallowed_tools_arg(&["--disallowedTools".into(), "Bash".into()]));
+        assert!(HEADLESS_DISALLOWED_TOOLS.contains("EnterPlanMode"));
+        assert!(HEADLESS_DISALLOWED_TOOLS.contains("CronCreate"));
+        assert!(HEADLESS_DISALLOWED_TOOLS.contains("Artifact"));
+        assert!(HEADLESS_DISALLOWED_TOOLS.contains("SendFeedback"));
     }
 }
