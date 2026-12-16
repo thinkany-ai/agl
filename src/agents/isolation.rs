@@ -403,34 +403,54 @@ fn prepare_codex_home(source: &Path, home: &Path) -> std::io::Result<()> {
             if lock == "auth.lock" && has_auth && std::fs::symlink_metadata(&target).is_err() {
                 let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&target);
             }
-            if std::fs::symlink_metadata(&target).is_ok() {
-                ensure_symlink(&target, &home.join(lock), Replace::NonDir)?;
-            }
+            let present = std::fs::symlink_metadata(&target).is_ok();
+            sync_codex_link(&target, &home.join(lock), present, Replace::NonDir);
         }
         for &name in CODEX_SHARED_ENTRIES {
             let target = source.join(name);
-            if std::fs::symlink_metadata(&target).is_err() {
-                continue;
-            }
+            let present = std::fs::symlink_metadata(&target).is_ok();
             let replace = match name {
                 "skills" => Replace::DirIf(|d| dir_only_contains(d, &[".system"])),
                 "plugins" => Replace::DirIf(|d| {
                     dir_only_contains(d, &["cache", ".remote-plugin-install-staging"])
                         && (!d.join("cache").exists() || dir_only_contains(&d.join("cache"), &["openai-curated-remote"]))
                 }),
-                "mcp-oauth-locks" => Replace::DirIf(|d| dir_only_contains(d, &[])),
+                "rules" | "browser" | "computer-use" | "mcp-oauth-locks" => Replace::DirIf(|d| dir_only_contains(d, &[])),
                 _ => Replace::SymlinkOnly,
             };
-            ensure_symlink(&target, &home.join(name), replace)?;
+            sync_codex_link(&target, &home.join(name), present, replace);
         }
         let bundled_src = source.join(".tmp").join("bundled-marketplaces");
+        let tmp_dir = home.join(".tmp");
+        let bundled_link = tmp_dir.join("bundled-marketplaces");
         if bundled_src.is_dir() {
-            let tmp_dir = home.join(".tmp");
-            std::fs::create_dir_all(&tmp_dir)?;
-            ensure_symlink(&bundled_src, &tmp_dir.join("bundled-marketplaces"), Replace::DirIf(|d| dir_only_contains(d, &[])))?;
+            match std::fs::create_dir_all(&tmp_dir) {
+                Ok(()) => sync_codex_link(&bundled_src, &bundled_link, true, Replace::DirIf(|d| dir_only_contains(d, &[]))),
+                Err(e) => eprintln!("agent home {}: {e}", tmp_dir.display()),
+            }
+        } else {
+            sync_codex_link(&bundled_src, &bundled_link, false, Replace::SymlinkOnly);
         }
     }
     Ok(())
+}
+
+/// Keeps `<link>` pointing at `<target>` when `present`, or removes a dangling
+/// link back to `<target>` when the source entry disappeared. Errors are logged
+/// per entry so one failure never aborts linking the rest of the Codex home.
+#[cfg(unix)]
+fn sync_codex_link(target: &Path, link: &Path, present: bool, replace: Replace) {
+    if !present {
+        if std::fs::read_link(link).ok().as_deref() == Some(target) {
+            if let Err(e) = std::fs::remove_file(link) {
+                eprintln!("agent home {}: {e}", link.display());
+            }
+        }
+        return;
+    }
+    if let Err(e) = ensure_symlink(target, link, replace) {
+        eprintln!("agent home {}: {e}", link.display());
+    }
 }
 
 /// Points `<home>/auth.json` at the person's, replacing a file Codex may
@@ -472,9 +492,15 @@ fn ensure_symlink(target: &Path, link: &Path, replace: Replace) -> std::io::Resu
         Ok(meta) if matches!(replace, Replace::NonDir) && !meta.is_dir() => std::fs::remove_file(link)?,
         Ok(meta) if meta.is_dir() => match replace {
             Replace::DirIf(ok) if ok(link) => std::fs::remove_dir_all(link)?,
-            _ => return Ok(()),
+            _ => {
+                eprintln!("agent home: keeping existing {} instead of linking {}", link.display(), target.display());
+                return Ok(());
+            }
         },
-        Ok(_) => return Ok(()),
+        Ok(_) => {
+            eprintln!("agent home: keeping existing {} instead of linking {}", link.display(), target.display());
+            return Ok(());
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -670,6 +696,13 @@ mod tests {
         let expected_source = serde_json::to_string(&home.join(".tmp/bundled-marketplaces/openai-bundled").display().to_string()).unwrap();
         assert_eq!(codex_args, vec!["-c".to_string(), format!("marketplaces.openai-bundled.source={expected_source}")]);
 
+        // Deleting a source entry cleans up its dangling link on the next run.
+        std::fs::remove_file(src.join("AGENTS.md")).unwrap();
+        std::fs::remove_dir_all(src.join(".tmp/bundled-marketplaces")).unwrap();
+        prepare_codex_home(&src, &home).unwrap();
+        assert!(std::fs::symlink_metadata(home.join("AGENTS.md")).is_err(), "dangling file symlink cleaned up");
+        assert!(std::fs::symlink_metadata(home.join(".tmp/bundled-marketplaces")).is_err(), "dangling bundled symlink cleaned up");
+
         // Same-path call is a safe no-op.
         prepare_codex_home(&src, &src).unwrap();
         assert!(std::fs::read_link(src.join("auth.json")).is_err());
@@ -698,11 +731,15 @@ mod tests {
         std::fs::create_dir_all(src.join("plugins/cache/openai-bundled/browser")).unwrap();
         std::fs::create_dir_all(src.join("skills/my-skill")).unwrap();
         std::fs::create_dir_all(src.join("rules")).unwrap();
+        std::fs::create_dir_all(src.join("browser")).unwrap();
+        std::fs::create_dir_all(src.join("computer-use")).unwrap();
 
-        // Pre-existing Codex-seeded default directories from before this fix.
+        // Pre-existing Codex-seeded default / empty directories from before this fix.
         std::fs::create_dir_all(home.join("skills/.system")).unwrap();
         std::fs::create_dir_all(home.join("plugins/.remote-plugin-install-staging")).unwrap();
         std::fs::create_dir_all(home.join("plugins/cache/openai-curated-remote")).unwrap();
+        std::fs::create_dir_all(home.join("browser")).unwrap();
+        std::fs::create_dir_all(home.join("computer-use")).unwrap();
         // A real directory with user-added content is never clobbered.
         std::fs::create_dir_all(home.join("rules/my-local-rule")).unwrap();
 
@@ -710,6 +747,8 @@ mod tests {
 
         assert_eq!(std::fs::read_link(home.join("skills")).unwrap(), src.join("skills"));
         assert_eq!(std::fs::read_link(home.join("plugins")).unwrap(), src.join("plugins"));
+        assert_eq!(std::fs::read_link(home.join("browser")).unwrap(), src.join("browser"));
+        assert_eq!(std::fs::read_link(home.join("computer-use")).unwrap(), src.join("computer-use"));
         assert!(std::fs::read_link(home.join("rules")).is_err(), "custom directory preserved");
         assert!(home.join("rules/my-local-rule").is_dir());
 
