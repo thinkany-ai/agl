@@ -400,8 +400,9 @@ fn prepare_codex_home(source: &Path, home: &Path) -> std::io::Result<()> {
         let has_auth = source.join("auth.json").is_file();
         for lock in ["auth.lock", "auth.json.lock"] {
             let target = source.join(lock);
-            if lock == "auth.lock" && has_auth && std::fs::symlink_metadata(&target).is_err() {
-                let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(&target);
+            if has_auth && std::fs::symlink_metadata(&target).is_err() {
+                use std::os::unix::fs::OpenOptionsExt;
+                let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(&target);
             }
             let present = std::fs::symlink_metadata(&target).is_ok();
             sync_codex_link(&target, &home.join(lock), present, Replace::NonDir);
@@ -627,7 +628,6 @@ mod tests {
     fn codex_home_links_login_locks_plugins_and_keeps_sessions_isolated() {
         let (src, home) = (dir("codex-src"), dir("codex-home"));
         std::fs::write(src.join("auth.json"), "{\"a\":1}").unwrap();
-        std::fs::write(src.join("auth.json.lock"), "").unwrap();
         std::fs::write(src.join("config.toml"), "model = \"x\"\n").unwrap();
         std::fs::write(src.join("AGENTS.md"), "rules").unwrap();
         std::fs::write(src.join("chrome-native-hosts-v2.json"), "{}").unwrap();
@@ -672,6 +672,7 @@ mod tests {
             assert_eq!(std::fs::read_link(home.join(name)).unwrap(), src.join(name), "{name}");
         }
         assert!(src.join("auth.lock").is_file(), "auth.lock created in source so both sides share one inode");
+        assert!(src.join("auth.json.lock").is_file(), "auth.json.lock created in source so both sides share one inode");
         assert_eq!(
             std::fs::read_link(home.join(".tmp/bundled-marketplaces")).unwrap(),
             src.join(".tmp/bundled-marketplaces")
