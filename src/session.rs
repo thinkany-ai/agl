@@ -1372,20 +1372,36 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         shared.meta.lock().unwrap().pending_approvals = approvals.len() + questions.len();
                     }
                     DriverMsg::Question(ask) => {
+                        let (origin, access) = {
+                            let m = shared.meta.lock().unwrap();
+                            (m.origin.clone(), m.access.clone())
+                        };
                         let request_id = short_id();
-                        // Questions require human input (never auto-approved by access policy);
-                        // give at least 30 minutes before timing out.
+                        // Questions require human input for interactive sessions;
+                        // headless remote hubs running in `full` access have no
+                        // question UI and would otherwise stall for 30 minutes.
                         let timeout = mgr.cfg.read().unwrap().approval_timeout_secs.max(1800);
                         emit!(AgentEvent::QuestionRequest {
                             request_id: request_id.clone(),
                             questions: ask.questions,
                             expires_at: now_ms() + timeout * 1000,
                         });
-                        questions.insert(
-                            request_id,
-                            Pending { key: ask.key, expires: Instant::now() + Duration::from_secs(timeout) },
-                        );
-                        mgr.set_status(&shared, "waiting");
+                        if should_auto_decline_question(&origin, &access) {
+                            if let Some(d) = driver.as_mut() {
+                                let _ = d.respond_question(&ask.key, None).await;
+                            }
+                            emit!(AgentEvent::QuestionResolved {
+                                request_id,
+                                answers: json!({}),
+                                by: "policy".into(),
+                            });
+                        } else {
+                            questions.insert(
+                                request_id,
+                                Pending { key: ask.key, expires: Instant::now() + Duration::from_secs(timeout) },
+                            );
+                            mgr.set_status(&shared, "waiting");
+                        }
                         shared.meta.lock().unwrap().pending_approvals = approvals.len() + questions.len();
                     }
                     DriverMsg::QuestionCancelled(key) => {
@@ -1655,6 +1671,10 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
     }
 }
 
+fn should_auto_decline_question(origin: &str, access: &str) -> bool {
+    origin != "local" && access == "full"
+}
+
 fn cancel_approvals(
     mgr: &Manager,
     shared: &Shared,
@@ -1789,5 +1809,13 @@ mod tests {
         );
         assert_eq!(mgr.agent_home_for_native("claude", "01a24e8b-860a-7e40-a34b-dfb90231690b"), None);
         assert_eq!(mgr.agent_home_for_native("codex", "unknown"), None);
+    }
+
+    #[test]
+    fn headless_remote_full_access_auto_declines_questions() {
+        assert!(should_auto_decline_question("https://sumus.ai/api/sumus-host/w/ws1", "full"));
+        assert!(!should_auto_decline_question("local", "full"));
+        assert!(!should_auto_decline_question("https://sumus.ai/api/sumus-host/w/ws1", "ask"));
+        assert!(!should_auto_decline_question("https://sumus.ai/api/sumus-host/w/ws1", "edit"));
     }
 }

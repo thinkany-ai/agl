@@ -490,13 +490,36 @@ pub async fn detect(cfg: &Config, check_updates: bool) -> Vec<AgentInfo> {
         let builtin = !custom.contains(&d.id);
         let icon = icons::for_agent(&d.id, custom_icons.get(&d.id).and_then(|i| i.as_deref()));
         async move {
-            let path = find_binary(&d);
-            let (version, latest_version, capabilities) = match &path {
+            let mut path = find_binary(&d);
+            let mut probe_err: Option<String> = None;
+            let version = match &path {
+                Some(p) => match version_checked(p).await {
+                    Ok(v) if is_expected_binary(&d.id, builtin, &v) => Some(v),
+                    Ok(v) => {
+                        crate::daemon_log::warn(
+                            "agents",
+                            format!("detect: ignoring unrecognized binary for {}: path={} version={:?}", d.id, p.display(), v),
+                        );
+                        path = None;
+                        None
+                    }
+                    Err(e) => {
+                        crate::daemon_log::warn(
+                            "agents",
+                            format!("detect: version probe failed for {}: path={} error={e:#}", d.id, p.display()),
+                        );
+                        probe_err = Some(e.to_string());
+                        None
+                    }
+                },
+                None => None,
+            };
+            let (latest_version, capabilities) = match &path {
                 Some(p) => {
                     let latest = async { if check_updates && builtin { install::latest_version(&d.id).await } else { None } };
-                    tokio::join!(version_of(p), latest, capabilities_of(d.protocol, p, builtin))
+                    tokio::join!(latest, capabilities_of(d.protocol, p, builtin))
                 }
-                None => (None, None, Vec::new()),
+                None => (None, Vec::new()),
             };
             let desktop_app = builtin.then(|| install::desktop_app(&d.id)).flatten();
             let status = if path.is_some() {
@@ -506,6 +529,7 @@ pub async fn detect(cfg: &Config, check_updates: bool) -> Vec<AgentInfo> {
             } else {
                 "not-found"
             };
+            let _ = probe_err;
             let update = (check_updates && builtin && path.is_some())
                 .then(|| install::update_status(&d.id, version.as_deref(), latest_version.as_deref()).to_string());
             AgentInfo {
@@ -551,9 +575,30 @@ async fn capabilities_of(protocol: Protocol, bin: &std::path::Path, builtin: boo
     }
 }
 
+/// Verify that a discovered built-in binary identifies itself as the expected
+/// CLI (e.g. a stray `claude` script or symlink on PATH that does not report
+/// `Claude Code` must not be treated as a working Claude Code install).
+fn is_expected_binary(id: &str, builtin: bool, version_line: &str) -> bool {
+    if !builtin {
+        return true;
+    }
+    match id {
+        "claude" => version_line.to_ascii_lowercase().contains("claude code"),
+        _ => true,
+    }
+}
+
+async fn version_checked(p: &std::path::Path) -> Result<String> {
+    let out = run_capture_checked(p, &["--version"], Duration::from_secs(8)).await?;
+    out.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(160).collect())
+        .ok_or_else(|| anyhow::anyhow!("`{} --version` produced no output", p.display()))
+}
+
 async fn version_of(p: &std::path::Path) -> Option<String> {
-    let out = run_capture(p, &["--version"], Duration::from_secs(8)).await?;
-    out.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(160).collect())
+    version_checked(p).await.ok()
 }
 
 /// Run a short command with the agent environment; stdout if it succeeded.
@@ -1048,7 +1093,32 @@ fn fingerprint(pid: u32) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Linux OOM-killer preference for agent child processes: raise `oom_score_adj`
+/// so a runaway CLI or tool child is reaped before the daemon itself.
+#[cfg(any(target_os = "linux", test))]
+const RUNTIME_OOM_SCORE_ADJ: i32 = 500;
+
+#[cfg(any(target_os = "linux", test))]
+fn raise_oom_score_adj_at(path: &Path, target: i32) -> bool {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if raw.trim().parse::<i32>().is_ok_and(|cur| cur >= target) {
+            return true;
+        }
+    }
+    std::fs::write(path, target.to_string()).is_ok()
+}
+
+fn raise_oom_score_adj(pid: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = raise_oom_score_adj_at(&PathBuf::from(format!("/proc/{pid}/oom_score_adj")), RUNTIME_OOM_SCORE_ADJ);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+}
+
 pub(crate) fn track(pid: u32) {
+    raise_oom_score_adj(pid);
     if cfg!(windows) {
         return;
     }
@@ -1062,22 +1132,65 @@ pub(crate) fn untrack(pid: u32) {
     let _ = std::fs::remove_file(pid_dir().join(pid.to_string()));
 }
 
-/// Kill agent process groups left by a daemon that did not exit cleanly.
+/// Kill agent process groups (and escaped descendants) left by a daemon that
+/// did not exit cleanly: SIGTERM first with a brief grace window, then SIGKILL.
 pub fn reap_orphans() -> usize {
     let Ok(rd) = std::fs::read_dir(pid_dir()) else { return 0 };
-    let mut n = 0;
+    let mut victims: Vec<(u32, String, PathBuf, Vec<u32>)> = Vec::new();
     for e in rd.flatten() {
         let path = e.path();
         let pid: Option<u32> = path.file_name().and_then(|f| f.to_str()).and_then(|f| f.parse().ok());
         if let (Some(pid), Ok(saved)) = (pid, std::fs::read_to_string(&path)) {
-            if fingerprint(pid).as_deref() == Some(saved.trim()) {
+            let saved = saved.trim().to_string();
+            if fingerprint(pid).as_deref() == Some(saved.as_str()) {
                 #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
-                n += 1;
+                let tree = descendants(pid);
+                #[cfg(not(unix))]
+                let tree = Vec::new();
+                victims.push((pid, saved, path, tree));
+                continue;
             }
         }
+        let _ = std::fs::remove_file(path);
+    }
+    if victims.is_empty() {
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        for (pid, _, _, tree) in &victims {
+            unsafe {
+                libc::kill(-(*pid as i32), libc::SIGTERM);
+                for child in tree {
+                    libc::kill(*child as i32, libc::SIGTERM);
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            let any_alive = victims
+                .iter()
+                .any(|(pid, saved, _, _)| fingerprint(*pid).as_deref() == Some(saved.as_str()));
+            if !any_alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for (pid, saved, _, tree) in &victims {
+            if fingerprint(*pid).as_deref() == Some(saved.as_str()) {
+                unsafe {
+                    libc::kill(-(*pid as i32), libc::SIGKILL);
+                }
+            }
+            for child in tree {
+                unsafe {
+                    libc::kill(*child as i32, libc::SIGKILL);
+                }
+            }
+        }
+    }
+    let n = victims.len();
+    for (_, _, path, _) in victims {
         let _ = std::fs::remove_file(path);
     }
     n
@@ -1194,6 +1307,32 @@ mod reap_tests {
         let status = child.wait().unwrap();
         assert!(!status.success(), "the orphan was killed");
         assert_eq!(reap_orphans(), 0, "records are consumed");
+    }
+
+    #[test]
+    fn oom_score_adj_raises_without_lowering() {
+        let dir = std::env::temp_dir().join(format!("agl-oom-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oom_score_adj");
+        std::fs::write(&path, "0\n").unwrap();
+        assert!(raise_oom_score_adj_at(&path, RUNTIME_OOM_SCORE_ADJ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "500");
+
+        // Already higher than target: leave untouched.
+        std::fs::write(&path, "800\n").unwrap();
+        assert!(raise_oom_score_adj_at(&path, RUNTIME_OOM_SCORE_ADJ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "800");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifies_builtin_claude_binary_identity() {
+        assert!(is_expected_binary("claude", true, "2.1.332 (Claude Code)"));
+        assert!(!is_expected_binary("claude", true, "v22.14.0"));
+        assert!(!is_expected_binary("claude", true, "usage: claude [options]"));
+        // Custom override in `custom_agents` is not gated.
+        assert!(is_expected_binary("claude", false, "custom-wrapper 1.0"));
+        assert!(is_expected_binary("codex", true, "codex-cli 0.165.0"));
     }
 }
 

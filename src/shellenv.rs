@@ -16,9 +16,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MARKER: &str = "__agl_env__";
+/// Retry a failed/timed-out login-shell probe after this long instead of
+/// pinning the degraded fallback environment for the whole daemon lifetime.
+const FAILED_LOGIN_TTL: Duration = Duration::from_secs(30);
 
 /// Windows: start a console program without a window (none flashes up
 /// under a GUI app).
@@ -29,10 +32,23 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const IMPORT_PREFIXES: &[&str] = &[
     "ANTHROPIC_",
     "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_",
+    "CLAUDE_CODE_SKIP_",
     "OPENAI_",
     "CODEX_",
     "GEMINI_",
     "GOOGLE_",
+    "CLOUD_ML_REGION",
+    "VERTEX_",
+    "AWS_",
+    "AZURE_",
+    "DEEPSEEK_",
+    "ZHIPU_",
+    "MINIMAX_",
+    "QWEN_",
+    "DASHSCOPE_",
+    "VOLC_",
+    "ARK_",
     "KIMI_",
     "MOONSHOT_",
     "XAI_",
@@ -40,6 +56,13 @@ const IMPORT_PREFIXES: &[&str] = &[
     "OPENROUTER_",
     "CURSOR_",
     "KIRO_",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
@@ -56,6 +79,17 @@ struct ShellEnv {
     /// Everything the login shell exports, for `${NAME}` in agent env
     /// (`expand`); unlike `vars`, never given to children wholesale.
     login: HashMap<String, String>,
+    /// Whether the login shell was probed successfully (or intentionally skipped).
+    /// When false (e.g. a slow profile timed out), `get()` retries after
+    /// `FAILED_LOGIN_TTL`.
+    login_complete: bool,
+    resolved_at: Instant,
+}
+
+impl ShellEnv {
+    fn is_stale(&self, now: Instant) -> bool {
+        !self.login_complete && now.saturating_duration_since(self.resolved_at) >= FAILED_LOGIN_TTL
+    }
 }
 
 /// The resolved environment; None until first needed or after `reload`.
@@ -210,12 +244,18 @@ fn extra_dirs() -> Vec<PathBuf> {
 }
 
 fn get() -> Arc<ShellEnv> {
+    let now = Instant::now();
     if let Some(env) = ENV.read().unwrap().clone() {
-        return env;
+        if !env.is_stale(now) {
+            return env;
+        }
     }
     let _guard = RESOLVING.lock().unwrap();
+    let now = Instant::now();
     if let Some(env) = ENV.read().unwrap().clone() {
-        return env;
+        if !env.is_stale(now) {
+            return env;
+        }
     }
     let env = Arc::new(resolve());
     *ENV.write().unwrap() = Some(env.clone());
@@ -223,7 +263,9 @@ fn get() -> Arc<ShellEnv> {
 }
 
 fn resolve() -> ShellEnv {
-    let login = login_shell_env();
+    let skip_login = cfg!(windows) || std::env::var_os("AGL_NO_LOGIN_SHELL").is_some();
+    let login = if skip_login { None } else { login_shell_env() };
+    let login_complete = skip_login || login.is_some();
     let mut path: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if !p.as_os_str().is_empty() && !path.contains(&p) {
@@ -253,7 +295,7 @@ fn resolve() -> ShellEnv {
             vars.insert(k.clone(), v.clone());
         }
     }
-    ShellEnv { path, vars, login }
+    ShellEnv { path, vars, login, login_complete, resolved_at: Instant::now() }
 }
 
 /// Resolve the login-shell environment now (it takes up to a few seconds).
@@ -492,5 +534,43 @@ mod tests {
         assert_eq!(path_entries()[0], dirs::home_dir().unwrap().join("agl-extra-home"));
         set_extra_paths(&[]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn import_prefixes_cover_cloud_providers_and_ca_bundles() {
+        for key in [
+            "AWS_PROFILE",
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "AZURE_OPENAI_API_KEY",
+            "VERTEX_PROJECT",
+            "CLOUD_ML_REGION",
+            "DEEPSEEK_API_KEY",
+            "GITHUB_TOKEN",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+        ] {
+            assert!(
+                IMPORT_PREFIXES.iter().any(|p| key.starts_with(p)),
+                "{key} should be imported from the login shell"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_login_shell_cache_expires_after_ttl() {
+        let t0 = Instant::now();
+        let failed = ShellEnv {
+            path: vec![],
+            vars: HashMap::new(),
+            login: HashMap::new(),
+            login_complete: false,
+            resolved_at: t0,
+        };
+        assert!(!failed.is_stale(t0));
+        assert!(failed.is_stale(t0 + FAILED_LOGIN_TTL));
+
+        let ok = ShellEnv { login_complete: true, ..failed };
+        assert!(!ok.is_stale(t0 + FAILED_LOGIN_TTL + Duration::from_secs(3600)));
     }
 }

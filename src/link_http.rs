@@ -62,6 +62,14 @@ const MAX_POISON_500_CYCLES: u8 = 3;
 const PENDING_EVENT_CAP: usize = 2048;
 /// Request ids remembered for redelivery.
 const SEEN_CAP: usize = 1024;
+/// Bounded HTTP-link payload caps for transient tool progress events.
+const HTTP_TOOL_INPUT_MAX_BYTES: usize = 2 * 1024;
+const HTTP_TOOL_FIELD_MAX_BYTES: usize = 512;
+const HTTP_TOOL_CONTENT_FIELD_MAX_BYTES: usize = 256;
+const HTTP_TOOL_OK_OUTPUT_MAX_BYTES: usize = 1024;
+const HTTP_TOOL_ERR_OUTPUT_MAX_BYTES: usize = 2 * 1024;
+const HTTP_TOOL_IMAGE_OUTPUT_MAX_BYTES: usize = 4 * 1024;
+const IMAGE_TOOL_CALL_CAP: usize = 256;
 
 /// The hub refused the machine's credentials (`link::refused`): retrying cannot help.
 #[derive(Debug)]
@@ -134,6 +142,9 @@ pub struct State {
     /// Upper bound discovered from `413 Payload Too Large` responses so a proxy
     /// tighter than the hub's announced `max_body` is respected on future sends.
     proxy_cap: Arc<AtomicUsize>,
+    /// Bounded queue of `(session_id, call_id)` for image-generation/editing
+    /// tools so non-image tools can drop bulky inline images on HTTP links.
+    image_tool_calls: VecDeque<(String, String)>,
 }
 
 impl Default for State {
@@ -149,6 +160,7 @@ impl Default for State {
             single_step: false,
             max_body: None,
             proxy_cap: Arc::new(AtomicUsize::new(BODY_MAX)),
+            image_tool_calls: VecDeque::new(),
         }
     }
 }
@@ -295,12 +307,13 @@ pub async fn connect_once(d: &Arc<Daemon>, link: &HubLink, kind: &str, secret: &
         single_step,
         max_body,
         proxy_cap,
+        image_tool_calls,
     } = state;
     let origin = Origin::Hub { url: hub.clone(), share_local: link.share_local };
     let out = out_tx.clone();
     tokio::select! {
         r = poll_loop(d, &http, &origin, link.max_body, out, ack, seen, max_body, proxy_cap, &limit) => r,
-        r = send_loop(d, &http, &origin, out_rx, pending, next_group_id, single_step, seen, proxy_cap, bus, &limit) => r,
+        r = send_loop(d, &http, &origin, out_rx, pending, next_group_id, single_step, seen, proxy_cap, image_tool_calls, bus, &limit) => r,
     }
 }
 
@@ -591,6 +604,196 @@ enum SendFailure {
     Transient,
 }
 
+/// Tools whose output images are deliverables for the user (matches the hub's
+/// `IMAGE_TOOL` pattern: `image.?(gen|edit)` or `(generate|edit).?image`).
+fn is_image_tool_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let matches_pair = |first: &str, second: &str| {
+        lower.match_indices(first).any(|(idx, _)| {
+            let after = idx + first.len();
+            lower[after..].starts_with(second)
+                || (after < bytes.len() && lower[after + 1..].starts_with(second))
+        })
+    };
+    matches_pair("image", "gen")
+        || matches_pair("image", "edit")
+        || matches_pair("generate", "image")
+        || matches_pair("edit", "image")
+}
+
+fn record_image_tool_call(calls: &mut VecDeque<(String, String)>, session_id: &str, call_id: &str) {
+    if call_id.is_empty() {
+        return;
+    }
+    if calls.iter().any(|(s, c)| s == session_id && c == call_id) {
+        return;
+    }
+    calls.push_back((session_id.to_string(), call_id.to_string()));
+    while calls.len() > IMAGE_TOOL_CALL_CAP {
+        calls.pop_front();
+    }
+}
+
+fn take_image_tool_call(calls: &mut VecDeque<(String, String)>, session_id: &str, call_id: &str) -> bool {
+    if let Some(pos) = calls.iter().position(|(s, c)| s == session_id && c == call_id) {
+        calls.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+fn clip_head(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}… [{} bytes truncated]", &s[..end], s.len() - end)
+}
+
+fn clip_tail(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut start = s.len() - max;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("[{} bytes truncated] …{}", start, &s[start..])
+}
+
+fn is_bulky_content_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "content"
+            | "contents"
+            | "file_text"
+            | "new_string"
+            | "old_string"
+            | "new_str"
+            | "old_str"
+            | "new_source"
+            | "patch"
+            | "diff"
+            | "text"
+            | "body"
+            | "code"
+            | "html"
+            | "markdown"
+            | "data"
+            | "base64"
+    )
+}
+
+fn is_summary_keep_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "path"
+            | "file_path"
+            | "filepath"
+            | "target_file"
+            | "filename"
+            | "command"
+            | "cmd"
+            | "pattern"
+            | "query"
+            | "url"
+            | "description"
+            | "prompt"
+            | "cwd"
+            | "workdir"
+            | "glob"
+    )
+}
+
+/// Keep `tool_start.input` compact on HTTP links so large file writes or diffs
+/// do not clog the 6 KiB chunked send queue while preserving display metadata.
+fn summarize_tool_input(input: &Value) -> Value {
+    match input {
+        Value::String(s) => Value::String(clip_head(s, HTTP_TOOL_FIELD_MAX_BYTES)),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let compact = match v {
+                    Value::String(s) if is_bulky_content_key(k) && s.len() > HTTP_TOOL_CONTENT_FIELD_MAX_BYTES => {
+                        Value::String(format!("[{} bytes]", s.len()))
+                    }
+                    Value::String(s) => Value::String(clip_head(s, HTTP_TOOL_FIELD_MAX_BYTES)),
+                    other => {
+                        let encoded = serde_json::to_string(other).unwrap_or_default();
+                        if encoded.len() > HTTP_TOOL_FIELD_MAX_BYTES {
+                            json!({"_truncated": true, "bytes": encoded.len()})
+                        } else {
+                            other.clone()
+                        }
+                    }
+                };
+                out.insert(k.clone(), compact);
+            }
+            let val = Value::Object(out);
+            let encoded_len = serde_json::to_string(&val).map(|s| s.len()).unwrap_or(0);
+            if encoded_len <= HTTP_TOOL_INPUT_MAX_BYTES {
+                return val;
+            }
+            let mut slim = serde_json::Map::new();
+            if let Value::Object(ref m) = val {
+                for (k, v) in m {
+                    if is_summary_keep_key(k) {
+                        slim.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            slim.insert("_truncated".into(), Value::Bool(true));
+            slim.insert("bytes".into(), json!(encoded_len));
+            Value::Object(slim)
+        }
+        other => {
+            let encoded = serde_json::to_string(other).unwrap_or_default();
+            if encoded.len() > HTTP_TOOL_INPUT_MAX_BYTES {
+                json!({"_truncated": true, "bytes": encoded.len()})
+            } else {
+                other.clone()
+            }
+        }
+    }
+}
+
+/// Compact transient tool progress events before queueing them onto the HTTP
+/// link: summarize bulky `tool_start.input`, clip `tool_end.output`, and strip
+/// inline images from non-image tools that the hub discards anyway.
+fn compact_for_http_link(mut msg: WireMsg, image_tool_calls: &mut VecDeque<(String, String)>) -> WireMsg {
+    if let WireMsg::Event(ref mut env) = msg {
+        let sid = env.session_id.clone();
+        match &mut env.event {
+            AgentEvent::ToolStart { call_id, name, input } => {
+                if is_image_tool_name(name) {
+                    record_image_tool_call(image_tool_calls, &sid, call_id);
+                }
+                *input = summarize_tool_input(input);
+            }
+            AgentEvent::ToolEnd { call_id, ok, output, images } => {
+                let is_img = take_image_tool_call(image_tool_calls, &sid, call_id);
+                if !is_img {
+                    images.clear();
+                }
+                if is_img {
+                    *output = clip_head(output, HTTP_TOOL_IMAGE_OUTPUT_MAX_BYTES);
+                } else if *ok {
+                    *output = clip_head(output, HTTP_TOOL_OK_OUTPUT_MAX_BYTES);
+                } else {
+                    *output = clip_tail(output, HTTP_TOOL_ERR_OUTPUT_MAX_BYTES);
+                }
+            }
+            _ => {}
+        }
+    }
+    msg
+}
+
 /// Post responses and the visible sessions' events in batches, in order.
 /// Unsent frames remain in `pending` across reconnects until `/machine/send`
 /// returns 2xx.
@@ -605,13 +808,14 @@ async fn send_loop(
     single_step: &mut bool,
     seen: &Arc<Mutex<Seen>>,
     proxy_cap: &Arc<AtomicUsize>,
+    image_tool_calls: &mut VecDeque<(String, String)>,
     mut bus: broadcast::Receiver<EventEnvelope>,
     limit: &AtomicUsize,
 ) -> Result<()> {
     loop {
         let max = limit.load(Ordering::Relaxed);
         if pending.is_empty() {
-            let m = next_out(d, origin, out, &mut bus).await?;
+            let m = compact_for_http_link(next_out(d, origin, out, &mut bus).await?, image_tool_calls);
             push_pending(pending, next_group_id, &m, max)?;
         }
         if !*single_step && !should_flush_immediately(pending) {
@@ -620,7 +824,8 @@ async fn send_loop(
             while pending.len() < BATCH_MAX && pending.iter().map(|f| f.json.len()).sum::<usize>() < max {
                 match tokio::time::timeout_at(window, next_out(d, origin, out, &mut bus)).await {
                     Ok(m) => {
-                        push_pending(pending, next_group_id, &m?, max)?;
+                        let m = compact_for_http_link(m?, image_tool_calls);
+                        push_pending(pending, next_group_id, &m, max)?;
                         if should_flush_immediately(pending) {
                             break;
                         }
@@ -958,5 +1163,108 @@ mod tests {
         let reply = WireMsg::Response { id: "c:1:turn".into(), result: Some(json!({"ok": true})), error: None };
         push_pending(&mut pending, &mut next_group, &reply, 6144).unwrap();
         assert!(should_flush_immediately(&pending), "RPC responses flush immediately");
+    }
+
+    #[test]
+    fn http_link_compacts_tool_inputs_outputs_and_non_image_tool_images() {
+        let mut image_calls = VecDeque::new();
+        let big_code = "fn main() {}\n".repeat(4000);
+        let write_start = WireMsg::Event(EventEnvelope {
+            session_id: "s1".into(),
+            seq: 1,
+            ts: 1,
+            event: AgentEvent::ToolStart {
+                call_id: "c1".into(),
+                name: "Write".into(),
+                input: json!({ "file_path": "/tmp/app.rs", "content": big_code }),
+            },
+        });
+        let compacted = compact_for_http_link(write_start, &mut image_calls);
+        let WireMsg::Event(EventEnvelope { event: AgentEvent::ToolStart { input, .. }, .. }) = compacted else {
+            panic!("expected ToolStart");
+        };
+        assert_eq!(input["file_path"], "/tmp/app.rs");
+        assert!(input["content"].as_str().unwrap().starts_with('['));
+        assert!(serde_json::to_string(&input).unwrap().len() < 256);
+
+        // Non-image tool: drop inline image and clip ok output to 1 KiB.
+        let read_end = WireMsg::Event(EventEnvelope {
+            session_id: "s1".into(),
+            seq: 2,
+            ts: 2,
+            event: AgentEvent::ToolEnd {
+                call_id: "c1".into(),
+                ok: true,
+                output: "a".repeat(8000),
+                images: vec![crate::protocol::ToolImage {
+                    mime_type: "image/png".into(),
+                    data: "AAAA".into(),
+                    omitted: false,
+                }],
+            },
+        });
+        let WireMsg::Event(EventEnvelope { event: AgentEvent::ToolEnd { output, images, .. }, .. }) =
+            compact_for_http_link(read_end, &mut image_calls)
+        else {
+            panic!("expected ToolEnd");
+        };
+        assert!(images.is_empty(), "non-image tool images must be stripped on HTTP links");
+        assert!(output.len() < 1100);
+
+        // Failed non-image tool preserves the error tail.
+        let err_end = WireMsg::Event(EventEnvelope {
+            session_id: "s1".into(),
+            seq: 3,
+            ts: 3,
+            event: AgentEvent::ToolEnd {
+                call_id: "c2".into(),
+                ok: false,
+                output: format!("{}FINAL_ERROR_LINE", "x".repeat(5000)),
+                images: vec![],
+            },
+        });
+        let WireMsg::Event(EventEnvelope { event: AgentEvent::ToolEnd { output, .. }, .. }) =
+            compact_for_http_link(err_end, &mut image_calls)
+        else {
+            panic!("expected ToolEnd");
+        };
+        assert!(output.ends_with("FINAL_ERROR_LINE"));
+        assert!(output.len() < 2200);
+
+        // Image-generation tool keeps both its image and output path.
+        let img_start = WireMsg::Event(EventEnvelope {
+            session_id: "s1".into(),
+            seq: 4,
+            ts: 4,
+            event: AgentEvent::ToolStart {
+                call_id: "img1".into(),
+                name: "imageGeneration".into(),
+                input: json!({ "prompt": "a red fox" }),
+            },
+        });
+        let _ = compact_for_http_link(img_start, &mut image_calls);
+        let img_end = WireMsg::Event(EventEnvelope {
+            session_id: "s1".into(),
+            seq: 5,
+            ts: 5,
+            event: AgentEvent::ToolEnd {
+                call_id: "img1".into(),
+                ok: true,
+                output: "saved to /tmp/fox.png".into(),
+                images: vec![crate::protocol::ToolImage {
+                    mime_type: "image/png".into(),
+                    data: "BBBB".into(),
+                    omitted: false,
+                }],
+            },
+        });
+        let WireMsg::Event(EventEnvelope { event: AgentEvent::ToolEnd { output, images, .. }, .. }) =
+            compact_for_http_link(img_end, &mut image_calls)
+        else {
+            panic!("expected ToolEnd");
+        };
+        assert_eq!(output, "saved to /tmp/fox.png");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].data, "BBBB");
     }
 }
