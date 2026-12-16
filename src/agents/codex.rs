@@ -177,6 +177,9 @@ fn app_server(bin: &Path, spec: &SpawnSpec) -> tokio::process::Command {
     let mut cmd = base_command(bin, spec);
     // notify=[] keeps the user's desktop notification hook from firing per turn.
     cmd.args(["app-server", "-c", "notify=[]", "--listen", "stdio://"]);
+    if let Some(home) = &spec.agent_home {
+        cmd.args(super::isolation::args(&spec.def, home));
+    }
     // Last, as separate argv entries (no shell): e.g. `-c key=value`.
     cmd.args(&spec.extra_args);
     cmd
