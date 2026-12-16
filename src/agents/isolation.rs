@@ -70,6 +70,11 @@ fn isolation(def: &AgentDef) -> Option<Isolation> {
     }
 }
 
+/// Whether `def` supports an isolated data/session home apart from the person's.
+pub fn supports_isolation(def: &AgentDef) -> bool {
+    isolation(def).is_some()
+}
+
 /// The home a new session of `def` should get, or None to use the person's
 /// own (other agents, or a login that cannot be shared).
 pub fn home_for(def: &AgentDef) -> Option<PathBuf> {
@@ -253,6 +258,9 @@ pub fn env(def: &AgentDef, home: &Path) -> Vec<(String, String)> {
             vec![("CODEX_HOME".into(), home.display().to_string())]
         }
         Protocol::Claude => {
+            if let Err(e) = prepare_claude_home(&claude_source(), home) {
+                eprintln!("agent home {}: {e}", home.display());
+            }
             // The person's own config directory names their keychain item;
             // empty means the default one. A value they set themselves wins.
             let store = shellenv::var("CLAUDE_SECURESTORAGE_CONFIG_DIR")
@@ -366,6 +374,56 @@ fn link_kiro_config(source: &Path, home: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Serializes preparing the shared Claude isolated home across concurrent spawns.
+static CLAUDE_PREPARE: Mutex<()> = Mutex::new(());
+
+/// The person's Claude Code config home (`~/.claude`, or `CLAUDE_CONFIG_DIR`).
+fn claude_source() -> PathBuf {
+    shellenv::var("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".claude"))
+}
+
+/// User-owned Claude Code config, skills, plugins, agents, hooks and MCP setup
+/// linked into the isolated `CLAUDE_CONFIG_DIR` while keeping `projects/`,
+/// `history.jsonl`, `todos/`, `debug/` and session files isolated.
+#[cfg(unix)]
+const CLAUDE_SHARED_ENTRIES: &[&str] = &[
+    "settings.json",
+    "settings.local.json",
+    "CLAUDE.md",
+    "skills",
+    "plugins",
+    "agents",
+    "commands",
+    "hooks",
+    "mcp.json",
+    ".mcp.json",
+];
+
+/// Prepares Claude Code's isolated `home` by linking allowlisted user config,
+/// skills, plugins and MCP files from `source` without sharing sessions.
+fn prepare_claude_home(source: &Path, home: &Path) -> std::io::Result<()> {
+    let _guard = CLAUDE_PREPARE.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(home)?;
+    if resolved(source) == resolved(home) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        for &name in CLAUDE_SHARED_ENTRIES {
+            let target = source.join(name);
+            let present = std::fs::symlink_metadata(&target).is_ok();
+            let replace = match name {
+                "skills" | "plugins" | "agents" | "commands" | "hooks" => Replace::DirIf(|d| dir_only_contains(d, &[])),
+                _ => Replace::SymlinkOnly,
+            };
+            sync_shared_link(&target, &home.join(name), present, replace);
+        }
+    }
+    Ok(())
+}
+
 /// Serializes preparing the shared Codex isolated home across concurrent spawns.
 static CODEX_PREPARE: Mutex<()> = Mutex::new(());
 
@@ -405,7 +463,7 @@ fn prepare_codex_home(source: &Path, home: &Path) -> std::io::Result<()> {
                 let _ = std::fs::OpenOptions::new().create(true).write(true).truncate(false).mode(0o600).open(&target);
             }
             let present = std::fs::symlink_metadata(&target).is_ok();
-            sync_codex_link(&target, &home.join(lock), present, Replace::NonDir);
+            sync_shared_link(&target, &home.join(lock), present, Replace::NonDir);
         }
         for &name in CODEX_SHARED_ENTRIES {
             let target = source.join(name);
@@ -419,18 +477,18 @@ fn prepare_codex_home(source: &Path, home: &Path) -> std::io::Result<()> {
                 "rules" | "browser" | "computer-use" | "mcp-oauth-locks" => Replace::DirIf(|d| dir_only_contains(d, &[])),
                 _ => Replace::SymlinkOnly,
             };
-            sync_codex_link(&target, &home.join(name), present, replace);
+            sync_shared_link(&target, &home.join(name), present, replace);
         }
         let bundled_src = source.join(".tmp").join("bundled-marketplaces");
         let tmp_dir = home.join(".tmp");
         let bundled_link = tmp_dir.join("bundled-marketplaces");
         if bundled_src.is_dir() {
             match std::fs::create_dir_all(&tmp_dir) {
-                Ok(()) => sync_codex_link(&bundled_src, &bundled_link, true, Replace::DirIf(|d| dir_only_contains(d, &[]))),
+                Ok(()) => sync_shared_link(&bundled_src, &bundled_link, true, Replace::DirIf(|d| dir_only_contains(d, &[]))),
                 Err(e) => eprintln!("agent home {}: {e}", tmp_dir.display()),
             }
         } else {
-            sync_codex_link(&bundled_src, &bundled_link, false, Replace::SymlinkOnly);
+            sync_shared_link(&bundled_src, &bundled_link, false, Replace::SymlinkOnly);
         }
     }
     Ok(())
@@ -440,7 +498,7 @@ fn prepare_codex_home(source: &Path, home: &Path) -> std::io::Result<()> {
 /// link back to `<target>` when the source entry disappeared. Errors are logged
 /// per entry so one failure never aborts linking the rest of the Codex home.
 #[cfg(unix)]
-fn sync_codex_link(target: &Path, link: &Path, present: bool, replace: Replace) {
+fn sync_shared_link(target: &Path, link: &Path, present: bool, replace: Replace) {
     if !present {
         if std::fs::read_link(link).ok().as_deref() == Some(target) {
             if let Err(e) = std::fs::remove_file(link) {
@@ -768,6 +826,36 @@ mod tests {
         assert!(vars.iter().any(|(k, _)| k == "CLAUDE_SECURESTORAGE_CONFIG_DIR"));
         assert!(env(&agent("gemini"), &home).is_empty());
         assert!(home_for(&agent("gemini")).is_none() && home_for(&agent("cursor")).is_none());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claude_home_links_user_config_and_keeps_sessions_isolated() {
+        let src = dir("claude-src");
+        let home = dir("claude-home");
+        std::fs::write(src.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+        std::fs::write(src.join("CLAUDE.md"), "be concise").unwrap();
+        std::fs::create_dir_all(src.join("skills/my-skill")).unwrap();
+        std::fs::create_dir_all(src.join("plugins/my-plugin")).unwrap();
+        std::fs::create_dir_all(src.join("projects/personal")).unwrap();
+        std::fs::write(src.join("history.jsonl"), "{}\n").unwrap();
+
+        prepare_claude_home(&src, &home).unwrap();
+
+        for name in ["settings.json", "CLAUDE.md", "skills", "plugins"] {
+            assert_eq!(std::fs::read_link(home.join(name)).unwrap(), src.join(name), "{name}");
+        }
+        // Session data stays isolated and is never linked from the person's home.
+        assert!(!home.join("projects").exists());
+        assert!(!home.join("history.jsonl").exists());
+
+        // Removing a source entry cleans up its stale symlink on the next prepare.
+        std::fs::remove_file(src.join("CLAUDE.md")).unwrap();
+        prepare_claude_home(&src, &home).unwrap();
+        assert!(std::fs::symlink_metadata(home.join("CLAUDE.md")).is_err());
+
+        std::fs::remove_dir_all(&src).unwrap();
         std::fs::remove_dir_all(&home).unwrap();
     }
 

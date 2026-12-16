@@ -17,6 +17,20 @@ use super::{
 };
 use crate::protocol::AgentEvent;
 
+/// Prompts larger than this go to `cursor-agent --print` on stdin instead of
+/// argv so Windows's 32 KiB CreateProcess limit and POSIX's single-argument
+/// limit (`E2BIG`) never fail spawns with `ENAMETOOLONG` / `E2BIG`.
+const CURSOR_ARGV_PROMPT_LIMIT_WIN32_CHARS: usize = 6_000;
+const CURSOR_ARGV_PROMPT_LIMIT_POSIX_BYTES: usize = 64 * 1024;
+
+fn cursor_prompt_via_stdin(prompt: &str, is_windows: bool) -> bool {
+    if is_windows {
+        prompt.chars().count() > CURSOR_ARGV_PROMPT_LIMIT_WIN32_CHARS
+    } else {
+        prompt.len() > CURSOR_ARGV_PROMPT_LIMIT_POSIX_BYTES
+    }
+}
+
 pub struct OneShotDriver {
     bin: PathBuf,
     spec: SpawnSpec,
@@ -62,7 +76,11 @@ impl OneShotDriver {
                 }
                 // Before `--`, so neither can be taken for the other.
                 cmd.args(&self.spec.extra_args);
-                cmd.arg("--").arg(text);
+                if cursor_prompt_via_stdin(text, cfg!(windows)) {
+                    stdin_text = Some(text.to_string());
+                } else {
+                    cmd.arg("--").arg(text);
+                }
             }
             _ => {
                 cmd.args(["--mode", "json"]);
@@ -615,5 +633,15 @@ exit 1\n",
         assert_eq!(models[0]["id"], "magpie/opencode-go/beam-free");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_switches_long_prompts_to_stdin() {
+        assert!(!cursor_prompt_via_stdin("hello", false));
+        assert!(!cursor_prompt_via_stdin("hello", true));
+        assert!(!cursor_prompt_via_stdin(&"a".repeat(6_000), true));
+        assert!(cursor_prompt_via_stdin(&"a".repeat(6_001), true));
+        assert!(!cursor_prompt_via_stdin(&"a".repeat(64 * 1024), false));
+        assert!(cursor_prompt_via_stdin(&"a".repeat(64 * 1024 + 1), false));
     }
 }

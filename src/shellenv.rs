@@ -15,10 +15,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MARKER: &str = "__agl_env__";
+/// Initial backoff before retrying a failed/timed-out login-shell probe in the
+/// background (exponential backoff up to `FAILED_LOGIN_MAX_TTL`).
+const FAILED_LOGIN_BASE_TTL: Duration = Duration::from_secs(30);
+const FAILED_LOGIN_MAX_TTL: Duration = Duration::from_secs(600);
 
 /// Windows: start a console program without a window (none flashes up
 /// under a GUI app).
@@ -26,13 +31,28 @@ const MARKER: &str = "__agl_env__";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Credential/config variables worth importing from the login shell.
+/// Broad cloud/VCS secrets (`AWS_*`, `AZURE_*`, `GITHUB_TOKEN`, `GH_TOKEN`)
+/// are intentionally excluded so they are not exposed to every agent and
+/// read-only/exec child; configure them per-agent with `${NAME}` if needed.
 const IMPORT_PREFIXES: &[&str] = &[
     "ANTHROPIC_",
     "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_",
+    "CLAUDE_CODE_SKIP_",
+    "AWS_BEARER_TOKEN_BEDROCK",
     "OPENAI_",
     "CODEX_",
     "GEMINI_",
     "GOOGLE_",
+    "CLOUD_ML_REGION",
+    "VERTEX_",
+    "DEEPSEEK_",
+    "ZHIPU_",
+    "MINIMAX_",
+    "QWEN_",
+    "DASHSCOPE_",
+    "VOLC_",
+    "ARK_",
     "KIMI_",
     "MOONSHOT_",
     "XAI_",
@@ -40,6 +60,11 @@ const IMPORT_PREFIXES: &[&str] = &[
     "OPENROUTER_",
     "CURSOR_",
     "KIRO_",
+    "NODE_EXTRA_CA_CERTS",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "NO_PROXY",
@@ -56,12 +81,31 @@ struct ShellEnv {
     /// Everything the login shell exports, for `${NAME}` in agent env
     /// (`expand`); unlike `vars`, never given to children wholesale.
     login: HashMap<String, String>,
+    /// Consecutive failed/timed-out login-shell probes (`0` when succeeded or
+    /// skipped). When `> 0`, `get()` serves the cached fallback immediately and
+    /// refreshes in a background thread once the backoff expires.
+    login_failures: u32,
+    resolved_at: Instant,
+}
+
+impl ShellEnv {
+    fn retry_ttl(&self) -> Duration {
+        let shift = self.login_failures.saturating_sub(1).min(5);
+        FAILED_LOGIN_BASE_TTL.saturating_mul(1u32 << shift).min(FAILED_LOGIN_MAX_TTL)
+    }
+
+    fn is_stale(&self, now: Instant) -> bool {
+        self.login_failures > 0 && now.saturating_duration_since(self.resolved_at) >= self.retry_ttl()
+    }
 }
 
 /// The resolved environment; None until first needed or after `reload`.
 static ENV: RwLock<Option<Arc<ShellEnv>>> = RwLock::new(None);
 /// Serializes resolving, so concurrent first uses ask the shell once.
 static RESOLVING: Mutex<()> = Mutex::new(());
+/// Ensures at most one background refresh runs when a failed login-shell probe
+/// expires.
+static REFRESHING: AtomicBool = AtomicBool::new(false);
 /// `extra_paths` from the config, searched before everything else.
 static EXTRA_PATHS: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
 
@@ -209,21 +253,56 @@ fn extra_dirs() -> Vec<PathBuf> {
     v
 }
 
+fn spawn_background_refresh(prev_failures: u32) {
+    if REFRESHING.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REFRESHING.store(false, Ordering::Release);
+        }
+    }
+    let spawned = std::thread::Builder::new().name("agl-shellenv-refresh".into()).spawn(move || {
+        let _guard = Guard;
+        let _lock = RESOLVING.lock().unwrap();
+        let current_failures = ENV.read().unwrap().as_ref().map_or(prev_failures, |e| e.login_failures);
+        if current_failures == 0 {
+            return;
+        }
+        let env = Arc::new(resolve(current_failures));
+        *ENV.write().unwrap() = Some(env);
+    });
+    if spawned.is_err() {
+        REFRESHING.store(false, Ordering::Release);
+    }
+}
+
 fn get() -> Arc<ShellEnv> {
+    let now = Instant::now();
     if let Some(env) = ENV.read().unwrap().clone() {
+        if env.is_stale(now) {
+            spawn_background_refresh(env.login_failures);
+        }
         return env;
     }
     let _guard = RESOLVING.lock().unwrap();
+    let now = Instant::now();
     if let Some(env) = ENV.read().unwrap().clone() {
+        if env.is_stale(now) {
+            spawn_background_refresh(env.login_failures);
+        }
         return env;
     }
-    let env = Arc::new(resolve());
+    let env = Arc::new(resolve(0));
     *ENV.write().unwrap() = Some(env.clone());
     env
 }
 
-fn resolve() -> ShellEnv {
-    let login = login_shell_env();
+fn resolve(prev_failures: u32) -> ShellEnv {
+    let skip_login = cfg!(windows) || std::env::var_os("AGL_NO_LOGIN_SHELL").is_some();
+    let login = if skip_login { None } else { login_shell_env() };
+    let login_failures = if skip_login || login.is_some() { 0 } else { prev_failures.saturating_add(1) };
     let mut path: Vec<PathBuf> = Vec::new();
     let mut push = |p: PathBuf| {
         if !p.as_os_str().is_empty() && !path.contains(&p) {
@@ -253,7 +332,7 @@ fn resolve() -> ShellEnv {
             vars.insert(k.clone(), v.clone());
         }
     }
-    ShellEnv { path, vars, login }
+    ShellEnv { path, vars, login, login_failures, resolved_at: Instant::now() }
 }
 
 /// Resolve the login-shell environment now (it takes up to a few seconds).
@@ -266,7 +345,7 @@ pub fn warm_up() {
 /// environment until the new one is ready.
 pub fn reload() {
     let _guard = RESOLVING.lock().unwrap();
-    let env = Arc::new(resolve());
+    let env = Arc::new(resolve(0));
     *ENV.write().unwrap() = Some(env);
 }
 
@@ -314,6 +393,19 @@ pub fn path_var() -> std::ffi::OsString {
 pub fn apply(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.env("PATH", path_var());
+    for (k, v) in &get().vars {
+        cmd.env(k, v);
+    }
+}
+
+/// Apply the agent environment to a synchronous `std::process::Command`.
+pub fn apply_std(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     cmd.env("PATH", path_var());
     for (k, v) in &get().vars {
         cmd.env(k, v);
@@ -384,7 +476,17 @@ pub fn which(name: &str) -> Option<PathBuf> {
     which_in(name, &path_entries(), cfg!(windows))
 }
 
+/// Find every runnable executable matching `name` on the agent PATH, in search
+/// order (deduplicated).
+pub fn which_all(name: &str) -> Vec<PathBuf> {
+    which_all_in(name, &path_entries(), cfg!(windows))
+}
+
 fn which_in(name: &str, dirs: &[PathBuf], windows: bool) -> Option<PathBuf> {
+    which_all_in(name, dirs, windows).into_iter().next()
+}
+
+fn which_all_in(name: &str, dirs: &[PathBuf], windows: bool) -> Vec<PathBuf> {
     let given = Path::new(name);
     let direct = given.is_absolute() || name.contains('/') || (windows && name.contains('\\'));
     // npm also writes an extensionless `sh` shim beside `<name>.cmd`, which
@@ -396,10 +498,18 @@ fn which_in(name: &str, dirs: &[PathBuf], windows: bool) -> Option<PathBuf> {
             vec![p]
         }
     };
-    if direct {
-        return candidates(given.to_path_buf()).into_iter().find(|p| runnable(p));
+    let mut out = Vec::new();
+    let iter: Box<dyn Iterator<Item = PathBuf>> = if direct {
+        Box::new(candidates(given.to_path_buf()).into_iter())
+    } else {
+        Box::new(dirs.iter().flat_map(|d| candidates(d.join(name))))
+    };
+    for p in iter {
+        if runnable(&p) && !out.contains(&p) {
+            out.push(p);
+        }
     }
-    dirs.iter().flat_map(|d| candidates(d.join(name))).find(|p| runnable(p))
+    out
 }
 
 fn runnable(p: &Path) -> bool {
@@ -492,5 +602,63 @@ mod tests {
         assert_eq!(path_entries()[0], dirs::home_dir().unwrap().join("agl-extra-home"));
         set_extra_paths(&[]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn import_prefixes_cover_model_providers_and_ca_bundles_without_broad_cloud_secrets() {
+        for key in [
+            "AWS_BEARER_TOKEN_BEDROCK",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "VERTEX_PROJECT",
+            "CLOUD_ML_REGION",
+            "DEEPSEEK_API_KEY",
+            "NODE_EXTRA_CA_CERTS",
+            "SSL_CERT_FILE",
+            "REQUESTS_CA_BUNDLE",
+        ] {
+            assert!(
+                IMPORT_PREFIXES.iter().any(|p| key.starts_with(p)),
+                "{key} should be imported from the login shell"
+            );
+        }
+        for secret in [
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "AZURE_CLIENT_SECRET",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+        ] {
+            assert!(
+                !IMPORT_PREFIXES.iter().any(|p| secret.starts_with(p)),
+                "{secret} must not be globally injected into every child process"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_login_shell_cache_backs_off_without_blocking() {
+        let t0 = Instant::now();
+        let fail1 = ShellEnv {
+            path: vec![],
+            vars: HashMap::new(),
+            login: HashMap::new(),
+            login_failures: 1,
+            resolved_at: t0,
+        };
+        assert_eq!(fail1.retry_ttl(), FAILED_LOGIN_BASE_TTL);
+        assert!(!fail1.is_stale(t0));
+        assert!(fail1.is_stale(t0 + FAILED_LOGIN_BASE_TTL));
+
+        let fail2 = ShellEnv { login_failures: 2, ..fail1 };
+        assert_eq!(fail2.retry_ttl(), FAILED_LOGIN_BASE_TTL * 2);
+        assert!(!fail2.is_stale(t0 + FAILED_LOGIN_BASE_TTL));
+        assert!(fail2.is_stale(t0 + FAILED_LOGIN_BASE_TTL * 2));
+
+        let fail_capped = ShellEnv { login_failures: 20, ..fail2 };
+        assert_eq!(fail_capped.retry_ttl(), FAILED_LOGIN_MAX_TTL);
+
+        let ok = ShellEnv { login_failures: 0, ..fail_capped };
+        assert!(!ok.is_stale(t0 + FAILED_LOGIN_MAX_TTL + Duration::from_secs(3600)));
     }
 }

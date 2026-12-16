@@ -61,17 +61,47 @@ impl Protocol {
             Protocol::Cursor | Protocol::Pi => "oneshot",
         }
     }
+}
 
-    /// `extra_args`, `instructions` and `ephemeral` say which
-    /// `session.create` launch settings the agent takes (agl 0.3.12+).
-    pub fn features(self) -> Vec<String> {
-        let f: &[&str] = match self {
-            Protocol::Claude => &["warm", "approvals", "steer", "interrupt", "models", "effort", "extra_args", "instructions", "ephemeral"],
-            Protocol::Codex => &["warm", "approvals", "steer", "interrupt", "models", "effort", "extra_args", "instructions", "ephemeral"],
-            Protocol::Acp => &["warm", "approvals", "interrupt", "models", "extra_args"],
-            Protocol::Cursor | Protocol::Pi => &["resume", "interrupt", "models", "extra_args"],
-        };
-        f.iter().map(|s| s.to_string()).collect()
+/// Typed capability contract for an agent driver. Deliberately omits `Default`
+/// so adding a capability forces every protocol branch in
+/// [`AgentDef::feature_contract`] to declare support explicitly at compile time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentFeatureContract {
+    pub warm: bool,
+    pub resume: bool,
+    pub approvals: bool,
+    pub steer: bool,
+    pub interrupt: bool,
+    pub models: bool,
+    pub effort: bool,
+    pub extra_args: bool,
+    pub instructions: bool,
+    pub ephemeral: bool,
+    pub question: bool,
+    pub isolated_home: bool,
+}
+
+impl AgentFeatureContract {
+    pub fn to_feature_names(self) -> Vec<String> {
+        [
+            (self.warm, "warm"),
+            (self.resume, "resume"),
+            (self.approvals, "approvals"),
+            (self.steer, "steer"),
+            (self.interrupt, "interrupt"),
+            (self.models, "models"),
+            (self.effort, "effort"),
+            (self.extra_args, "extra_args"),
+            (self.instructions, "instructions"),
+            (self.ephemeral, "ephemeral"),
+            (self.question, "question"),
+            (self.isolated_home, "isolated_home"),
+        ]
+        .into_iter()
+        .filter(|&(on, _)| on)
+        .map(|(_, name)| name.to_string())
+        .collect()
     }
 }
 
@@ -87,20 +117,58 @@ pub struct AgentDef {
 }
 
 impl AgentDef {
-    /// What this agent takes (`Protocol::features`), plus `instructions`
-    /// for the built-in agents whose CLI appends to its own system prompt:
-    /// Pi and OMP (`--append-system-prompt`), Grok (ACP `_meta.rules`),
-    /// Antigravity (ACP `_meta.antigravity.systemPrompt.append`); and
-    /// `effort` for Antigravity (its ACP `thought_level` option).
+    /// Typed capability contract for this agent (compile-time exhaustive).
+    pub fn feature_contract(&self) -> AgentFeatureContract {
+        let appends_instructions = self.appends_instructions().is_some();
+        let isolated_home = isolation::supports_isolation(self);
+        match self.protocol {
+            Protocol::Claude | Protocol::Codex => AgentFeatureContract {
+                warm: true,
+                resume: false,
+                approvals: true,
+                steer: true,
+                interrupt: true,
+                models: true,
+                effort: true,
+                extra_args: true,
+                instructions: true,
+                ephemeral: true,
+                question: true,
+                isolated_home,
+            },
+            Protocol::Acp => AgentFeatureContract {
+                warm: true,
+                resume: false,
+                approvals: true,
+                steer: false,
+                interrupt: true,
+                models: true,
+                effort: self.id == "antigravity",
+                extra_args: true,
+                instructions: appends_instructions,
+                ephemeral: false,
+                question: false,
+                isolated_home,
+            },
+            Protocol::Cursor | Protocol::Pi => AgentFeatureContract {
+                warm: false,
+                resume: true,
+                approvals: false,
+                steer: false,
+                interrupt: true,
+                models: true,
+                effort: false,
+                extra_args: true,
+                instructions: appends_instructions,
+                ephemeral: false,
+                question: false,
+                isolated_home,
+            },
+        }
+    }
+
     pub fn features(&self) -> Vec<String> {
-        let mut f = self.protocol.features();
-        if self.appends_instructions().is_some() && !f.iter().any(|x| x == "instructions") {
-            f.push("instructions".into());
-        }
-        if (self.id.as_str(), self.protocol) == ("antigravity", Protocol::Acp) && !f.iter().any(|x| x == "effort") {
-            f.push("effort".into());
-        }
-        f
+        self.feature_contract().to_feature_names()
     }
 
     /// How a built-in agent outside Claude Code and Codex takes
@@ -195,6 +263,10 @@ pub fn find_binary(d: &AgentDef) -> Option<PathBuf> {
     if let Ok(p) = std::env::var(&env_key) {
         return Some(PathBuf::from(p));
     }
+    if needs_claude_binary_verification(d) {
+        let candidates: Vec<PathBuf> = d.commands.iter().flat_map(|c| shellenv::which_all(c)).collect();
+        return select_claude_binary(&candidates);
+    }
     if let Some(p) = d.commands.iter().find_map(|c| shellenv::which(c)) {
         return Some(p);
     }
@@ -210,6 +282,122 @@ pub fn find_binary(d: &AgentDef) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn needs_claude_binary_verification(d: &AgentDef) -> bool {
+    d.id == "claude" && d.protocol == Protocol::Claude && d.commands.len() == 1 && d.commands[0] == "claude"
+}
+
+fn select_claude_binary(candidates: &[PathBuf]) -> Option<PathBuf> {
+    let mut fallback = None;
+    for candidate in candidates {
+        match check_claude_binary(candidate) {
+            ClaudeBinaryCheck::Verified => return Some(candidate.clone()),
+            ClaudeBinaryCheck::Unrecognized(ver) => {
+                crate::daemon_log::warn(
+                    "agents",
+                    format!(
+                        "find_binary: skipping unrecognized claude binary path={} version={:?}",
+                        candidate.display(),
+                        ver
+                    ),
+                );
+            }
+            ClaudeBinaryCheck::ProbeFailed(err) => {
+                crate::daemon_log::warn(
+                    "agents",
+                    format!("find_binary: claude version probe failed path={} error={err}", candidate.display()),
+                );
+                fallback.get_or_insert_with(|| candidate.clone());
+            }
+        }
+    }
+    fallback
+}
+
+async fn find_binary_async(d: &AgentDef) -> Option<PathBuf> {
+    let d = d.clone();
+    tokio::task::spawn_blocking(move || find_binary(&d)).await.ok().flatten()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClaudeBinaryCheck {
+    Verified,
+    Unrecognized(String),
+    ProbeFailed(String),
+}
+
+fn probe_version_sync(bin: &Path, timeout: Duration) -> Result<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    shellenv::apply_std(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("spawn failed: {e}"))?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("timed out after {}s", timeout.as_secs());
+            }
+            Err(e) => {
+                let _ = child.kill();
+                bail!("wait failed: {e}");
+            }
+        }
+    }
+    let out = child.wait_with_output().map_err(|e| anyhow::anyhow!("read output failed: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr[..out.stderr.len().min(512)]).trim().to_string();
+        if stderr.is_empty() {
+            bail!("exited with {}", out.status);
+        }
+        bail!("exited with {}: {stderr}", out.status);
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(4096)]);
+    stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(160).collect())
+        .ok_or_else(|| anyhow::anyhow!("empty --version output"))
+}
+
+fn check_claude_binary(bin: &Path) -> ClaudeBinaryCheck {
+    type CacheKey = (PathBuf, Option<std::time::SystemTime>, u64);
+    type CacheVal = (ClaudeBinaryCheck, std::time::Instant);
+    static CACHE: OnceLock<std::sync::Mutex<HashMap<CacheKey, CacheVal>>> = OnceLock::new();
+    const PROBE_FAILURE_TTL: Duration = Duration::from_secs(10);
+
+    let meta = std::fs::metadata(bin).ok();
+    let key: CacheKey = (
+        bin.to_path_buf(),
+        meta.as_ref().and_then(|m| m.modified().ok()),
+        meta.as_ref().map_or(0, |m| m.len()),
+    );
+    let cache = CACHE.get_or_init(Default::default);
+    {
+        let guard = cache.lock().unwrap();
+        if let Some((result, stored_at)) = guard.get(&key) {
+            let expired = matches!(result, ClaudeBinaryCheck::ProbeFailed(_))
+                && stored_at.elapsed() >= PROBE_FAILURE_TTL;
+            if !expired {
+                return result.clone();
+            }
+        }
+    }
+    let result = match probe_version_sync(bin, Duration::from_secs(3)) {
+        Ok(ver) if is_expected_binary("claude", true, &ver) => ClaudeBinaryCheck::Verified,
+        Ok(ver) => ClaudeBinaryCheck::Unrecognized(ver),
+        Err(e) => ClaudeBinaryCheck::ProbeFailed(e.to_string()),
+    };
+    cache.lock().unwrap().insert(key, (result.clone(), std::time::Instant::now()));
+    result
 }
 
 /// The Codex CLI inside a desktop app's `Contents/Resources`: the
@@ -402,6 +590,80 @@ fn write_no_browser(_dir: &Path) -> Option<PathBuf> {
     None
 }
 
+/// One timed stage of starting an agent driver (`Driver::spawn`), logged
+/// locally and attached to `TurnEnded.timing.open_steps` on cold launches
+/// and startup failures.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OpenStep {
+    pub step: String,
+    pub ms: u64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Error returned by [`Driver::spawn`], preserving completed/failed startup steps.
+#[derive(Debug)]
+pub struct SpawnError {
+    pub error: anyhow::Error,
+    pub open_steps: Vec<OpenStep>,
+}
+
+#[derive(Debug, Default)]
+pub(super) struct OpenTracker {
+    steps: Vec<OpenStep>,
+}
+
+impl OpenTracker {
+    fn new() -> Self {
+        Self { steps: Vec::new() }
+    }
+
+    pub(super) fn push(&mut self, step: &str, ms: u64, ok: bool, error: Option<String>) {
+        let error = error.map(|e| e.lines().next().unwrap_or_default().chars().take(160).collect());
+        self.steps.push(OpenStep { step: step.to_string(), ms, ok, error });
+    }
+
+    pub(super) fn record_sync<T>(&mut self, step: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
+        let t0 = std::time::Instant::now();
+        match f() {
+            Ok(v) => {
+                self.push(step, t0.elapsed().as_millis() as u64, true, None);
+                Ok(v)
+            }
+            Err(e) => {
+                self.push(step, t0.elapsed().as_millis() as u64, false, Some(format!("{e:#}")));
+                Err(e)
+            }
+        }
+    }
+
+    pub(super) async fn record<T, F>(&mut self, step: &str, fut: F) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let t0 = std::time::Instant::now();
+        match fut.await {
+            Ok(v) => {
+                self.push(step, t0.elapsed().as_millis() as u64, true, None);
+                Ok(v)
+            }
+            Err(e) => {
+                self.push(step, t0.elapsed().as_millis() as u64, false, Some(format!("{e:#}")));
+                Err(e)
+            }
+        }
+    }
+
+    fn summary(&self) -> String {
+        self.steps
+            .iter()
+            .map(|s| if s.ok { format!("{}={}ms", s.step, s.ms) } else { format!("{}=ERR({}ms)", s.step, s.ms) })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
 pub enum Driver {
     Claude(claude::ClaudeDriver),
     Codex(codex::CodexDriver),
@@ -410,16 +672,48 @@ pub enum Driver {
 }
 
 impl Driver {
-    pub async fn spawn(spec: &SpawnSpec, tx: DriverTx) -> Result<Driver> {
-        let Some(bin) = find_binary(&spec.def) else {
-            bail!("agent `{}` is not installed (looked for {} on PATH)", spec.def.id, spec.def.commands.join(", "));
+    pub async fn spawn(spec: &SpawnSpec, tx: DriverTx) -> std::result::Result<(Driver, Vec<OpenStep>), SpawnError> {
+        let mut tracker = OpenTracker::new();
+        let bin = match tracker
+            .record("find_binary", async {
+                find_binary_async(&spec.def).await.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "agent `{}` is not installed (looked for {} on PATH)",
+                        spec.def.id,
+                        spec.def.commands.join(", ")
+                    )
+                })
+            })
+            .await
+        {
+            Ok(bin) => bin,
+            Err(error) => {
+                crate::daemon_log::warn(
+                    "agents",
+                    format!("spawn failed: agent={} steps=[{}] error={error:#}", spec.def.id, tracker.summary()),
+                );
+                return Err(SpawnError { error, open_steps: tracker.steps });
+            }
         };
-        Ok(match spec.def.protocol {
-            Protocol::Claude => Driver::Claude(claude::ClaudeDriver::spawn(&bin, spec, tx).await?),
-            Protocol::Codex => Driver::Codex(codex::CodexDriver::spawn(&bin, spec, tx).await?),
-            Protocol::Acp => Driver::Acp(acp::AcpDriver::spawn(&bin, spec, tx).await?),
-            Protocol::Cursor | Protocol::Pi => Driver::OneShot(oneshot::OneShotDriver::new(bin, spec, tx)),
-        })
+        let res = match spec.def.protocol {
+            Protocol::Claude => claude::ClaudeDriver::spawn(&bin, spec, tx, &mut tracker).await.map(Driver::Claude),
+            Protocol::Codex => codex::CodexDriver::spawn(&bin, spec, tx, &mut tracker).await.map(Driver::Codex),
+            Protocol::Acp => acp::AcpDriver::spawn(&bin, spec, tx, &mut tracker).await.map(Driver::Acp),
+            Protocol::Cursor | Protocol::Pi => Ok(Driver::OneShot(oneshot::OneShotDriver::new(bin, spec, tx))),
+        };
+        match res {
+            Ok(driver) => {
+                crate::daemon_log::info("agents", format!("spawn ok: agent={} steps=[{}]", spec.def.id, tracker.summary()));
+                Ok((driver, tracker.steps))
+            }
+            Err(error) => {
+                crate::daemon_log::warn(
+                    "agents",
+                    format!("spawn failed: agent={} steps=[{}] error={error:#}", spec.def.id, tracker.summary()),
+                );
+                Err(SpawnError { error, open_steps: tracker.steps })
+            }
+        }
     }
 
     pub async fn prompt(&mut self, text: &str) -> Result<()> {
@@ -492,13 +786,34 @@ pub async fn detect(cfg: &Config, check_updates: bool) -> Vec<AgentInfo> {
         let builtin = !custom.contains(&d.id);
         let icon = icons::for_agent(&d.id, custom_icons.get(&d.id).and_then(|i| i.as_deref()));
         async move {
-            let path = find_binary(&d);
-            let (version, latest_version, capabilities) = match &path {
+            let mut path = find_binary_async(&d).await;
+            let version = match &path {
+                Some(p) => match version_checked(p).await {
+                    Ok(v) if is_expected_binary(&d.id, builtin, &v) => Some(v),
+                    Ok(v) => {
+                        crate::daemon_log::warn(
+                            "agents",
+                            format!("detect: ignoring unrecognized binary for {}: path={} version={:?}", d.id, p.display(), v),
+                        );
+                        path = None;
+                        None
+                    }
+                    Err(e) => {
+                        crate::daemon_log::warn(
+                            "agents",
+                            format!("detect: version probe failed for {}: path={} error={e:#}", d.id, p.display()),
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            let (latest_version, capabilities) = match &path {
                 Some(p) => {
                     let latest = async { if check_updates && builtin { install::latest_version(&d.id).await } else { None } };
-                    tokio::join!(version_of(p), latest, capabilities_of(d.protocol, p, builtin))
+                    tokio::join!(latest, capabilities_of(d.protocol, p, builtin))
                 }
-                None => (None, None, Vec::new()),
+                None => (None, Vec::new()),
             };
             let desktop_app = builtin.then(|| install::desktop_app(&d.id)).flatten();
             let status = if path.is_some() {
@@ -555,9 +870,30 @@ async fn capabilities_of(protocol: Protocol, bin: &std::path::Path, builtin: boo
     }
 }
 
+/// Verify that a discovered built-in binary identifies itself as the expected
+/// CLI (e.g. a stray `claude` script or symlink on PATH that does not report
+/// `Claude Code` must not be treated as a working Claude Code install).
+fn is_expected_binary(id: &str, builtin: bool, version_line: &str) -> bool {
+    if !builtin {
+        return true;
+    }
+    match id {
+        "claude" => version_line.to_ascii_lowercase().contains("claude code"),
+        _ => true,
+    }
+}
+
+async fn version_checked(p: &std::path::Path) -> Result<String> {
+    let out = run_capture_checked(p, &["--version"], Duration::from_secs(8)).await?;
+    out.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(160).collect())
+        .ok_or_else(|| anyhow::anyhow!("`{} --version` produced no output", p.display()))
+}
+
 async fn version_of(p: &std::path::Path) -> Option<String> {
-    let out = run_capture(p, &["--version"], Duration::from_secs(8)).await?;
-    out.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(160).collect())
+    version_checked(p).await.ok()
 }
 
 /// Run a short command with the agent environment; stdout if it succeeded.
@@ -615,7 +951,7 @@ pub async fn list_models(cfg: &Config, id: &str) -> Result<Value> {
 pub async fn list_models_with_options(cfg: &Config, id: &str, force: bool) -> Result<Value> {
     let res = async {
         let Some(d) = find_def(cfg, id) else { bail!("unknown agent `{id}`") };
-        let Some(bin) = find_binary(&d) else {
+        let Some(bin) = find_binary_async(&d).await else {
             models_cache::remove(id);
             bail!("agent `{id}` is not installed");
         };
@@ -1052,7 +1388,32 @@ fn fingerprint(pid: u32) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// Linux OOM-killer preference for agent child processes: raise `oom_score_adj`
+/// so a runaway CLI or tool child is reaped before the daemon itself.
+#[cfg(any(target_os = "linux", test))]
+const RUNTIME_OOM_SCORE_ADJ: i32 = 500;
+
+#[cfg(any(target_os = "linux", test))]
+fn raise_oom_score_adj_at(path: &Path, target: i32) -> bool {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if raw.trim().parse::<i32>().is_ok_and(|cur| cur >= target) {
+            return true;
+        }
+    }
+    std::fs::write(path, target.to_string()).is_ok()
+}
+
+fn raise_oom_score_adj(pid: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = raise_oom_score_adj_at(&PathBuf::from(format!("/proc/{pid}/oom_score_adj")), RUNTIME_OOM_SCORE_ADJ);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pid;
+}
+
 pub(crate) fn track(pid: u32) {
+    raise_oom_score_adj(pid);
     if cfg!(windows) {
         return;
     }
@@ -1066,23 +1427,86 @@ pub(crate) fn untrack(pid: u32) {
     let _ = std::fs::remove_file(pid_dir().join(pid.to_string()));
 }
 
-/// Kill agent process groups left by a daemon that did not exit cleanly.
+struct OrphanVictim {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pid: u32,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    saved: String,
+    path: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    tree: Vec<(u32, String)>,
+}
+
+/// Kill agent process groups (and escaped descendants) left by a daemon that
+/// did not exit cleanly: SIGTERM first with a brief grace window, then SIGKILL.
 pub fn reap_orphans() -> usize {
     let Ok(rd) = std::fs::read_dir(pid_dir()) else { return 0 };
-    let mut n = 0;
+    let mut victims: Vec<OrphanVictim> = Vec::new();
     for e in rd.flatten() {
         let path = e.path();
         let pid: Option<u32> = path.file_name().and_then(|f| f.to_str()).and_then(|f| f.parse().ok());
         if let (Some(pid), Ok(saved)) = (pid, std::fs::read_to_string(&path)) {
-            if fingerprint(pid).as_deref() == Some(saved.trim()) {
+            let saved = saved.trim().to_string();
+            if fingerprint(pid).as_deref() == Some(saved.as_str()) {
                 #[cfg(unix)]
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                }
-                n += 1;
+                let tree: Vec<(u32, String)> = descendants(pid)
+                    .into_iter()
+                    .filter_map(|child| fingerprint(child).map(|fp| (child, fp)))
+                    .collect();
+                #[cfg(not(unix))]
+                let tree: Vec<(u32, String)> = Vec::new();
+                victims.push(OrphanVictim { pid, saved, path, tree });
+                continue;
             }
         }
         let _ = std::fs::remove_file(path);
+    }
+    if victims.is_empty() {
+        return 0;
+    }
+    #[cfg(unix)]
+    {
+        for v in &victims {
+            unsafe {
+                libc::kill(-(v.pid as i32), libc::SIGTERM);
+                for (child, child_fp) in &v.tree {
+                    if fingerprint(*child).as_deref() == Some(child_fp.as_str()) {
+                        libc::kill(*child as i32, libc::SIGTERM);
+                    }
+                }
+            }
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            let any_alive = victims.iter().any(|v| {
+                fingerprint(v.pid).as_deref() == Some(v.saved.as_str())
+                    || v.tree
+                        .iter()
+                        .any(|(child, child_fp)| fingerprint(*child).as_deref() == Some(child_fp.as_str()))
+            });
+            if !any_alive {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for v in &victims {
+            if fingerprint(v.pid).as_deref() == Some(v.saved.as_str()) {
+                unsafe {
+                    libc::kill(-(v.pid as i32), libc::SIGKILL);
+                }
+            }
+            for (child, child_fp) in &v.tree {
+                if fingerprint(*child).as_deref() == Some(child_fp.as_str()) {
+                    unsafe {
+                        libc::kill(*child as i32, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+    }
+    let n = victims.len();
+    for v in victims {
+        let _ = std::fs::remove_file(v.path);
     }
     n
 }
@@ -1199,6 +1623,57 @@ mod reap_tests {
         assert!(!status.success(), "the orphan was killed");
         assert_eq!(reap_orphans(), 0, "records are consumed");
     }
+
+    #[test]
+    fn oom_score_adj_raises_without_lowering() {
+        let dir = std::env::temp_dir().join(format!("agl-oom-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oom_score_adj");
+        std::fs::write(&path, "0\n").unwrap();
+        assert!(raise_oom_score_adj_at(&path, RUNTIME_OOM_SCORE_ADJ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "500");
+
+        // Already higher than target: leave untouched.
+        std::fs::write(&path, "800\n").unwrap();
+        assert!(raise_oom_score_adj_at(&path, RUNTIME_OOM_SCORE_ADJ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "800");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verifies_builtin_claude_binary_identity() {
+        assert!(is_expected_binary("claude", true, "2.1.332 (Claude Code)"));
+        assert!(!is_expected_binary("claude", true, "v22.14.0"));
+        assert!(!is_expected_binary("claude", true, "usage: claude [options]"));
+        // Custom override in `custom_agents` is not gated.
+        assert!(is_expected_binary("claude", false, "custom-wrapper 1.0"));
+        assert!(is_expected_binary("codex", true, "codex-cli 0.165.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_binary_skips_unrecognized_claude_and_selects_real_one() {
+        use std::os::unix::fs::PermissionsExt;
+        std::env::set_var("AGL_NO_LOGIN_SHELL", "1");
+        let root = std::env::temp_dir().join(format!("agl-claude-find-{}", uuid::Uuid::new_v4().simple()));
+        let fake_dir = root.join("first");
+        let real_dir = root.join("second");
+        std::fs::create_dir_all(&fake_dir).unwrap();
+        std::fs::create_dir_all(&real_dir).unwrap();
+
+        let fake_bin = fake_dir.join("claude");
+        std::fs::write(&fake_bin, "#!/bin/sh\necho 'unrelated-tool 1.0.0'\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let real_bin = real_dir.join("claude");
+        std::fs::write(&real_bin, "#!/bin/sh\necho '2.1.332 (Claude Code)'\n").unwrap();
+        std::fs::set_permissions(&real_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(select_claude_binary(&[fake_bin.clone(), real_bin.clone()]), Some(real_bin));
+        assert_eq!(select_claude_binary(&[fake_bin]), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]
@@ -1233,6 +1708,25 @@ mod tests {
         for id in ["gemini", "opencode", "kimi", "hermes", "openclaw", "droid", "cursor"] {
             assert!(!takes(id), "{id}");
         }
+    }
+
+    #[test]
+    fn feature_contract_declares_typed_capabilities() {
+        let reg = registry(&Config::default());
+        let contract = |id: &str| reg.iter().find(|d| d.id == id).unwrap().feature_contract();
+
+        let claude = contract("claude");
+        assert!(claude.warm && claude.effort && claude.instructions && claude.question && claude.isolated_home);
+        let codex = contract("codex");
+        assert!(codex.warm && codex.effort && codex.instructions && codex.question && codex.isolated_home);
+        let agy = contract("antigravity");
+        assert!(agy.effort && agy.instructions && agy.isolated_home && !agy.question);
+        let gemini = contract("gemini");
+        assert!(!gemini.effort && !gemini.instructions && !gemini.isolated_home);
+        let cursor = contract("cursor");
+        assert!(!cursor.warm && cursor.resume && !cursor.effort);
+        let pi = contract("pi");
+        assert!(!pi.warm && pi.resume && pi.instructions && pi.isolated_home);
     }
 
     use super::*;
