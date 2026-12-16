@@ -18,6 +18,7 @@
 mod acp;
 mod claude;
 mod codex;
+pub mod error_class;
 pub mod icons;
 mod install;
 pub mod isolation;

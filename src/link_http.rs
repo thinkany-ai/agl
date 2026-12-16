@@ -946,6 +946,7 @@ mod tests {
                 turn_id: "t1".into(),
                 outcome: "completed".into(),
                 error: None,
+                error_code: None,
                 usage: None,
                 timing: None,
                 text: Some("hello".into()),

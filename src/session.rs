@@ -414,7 +414,7 @@ impl Manager {
             // The previous daemon died without ending these turns.
             for turn_id in &unfinished {
                 let error = Some(format!("the {} daemon stopped during this turn", crate::brand::get().display_name));
-                self.emit(&shared, AgentEvent::TurnEnded { turn_id: turn_id.clone(), outcome: "aborted".into(), error, usage: None, timing: None, text: None });
+                self.emit(&shared, AgentEvent::TurnEnded { turn_id: turn_id.clone(), outcome: "aborted".into(), error, error_code: None, usage: None, timing: None, text: None });
             }
             if !unfinished.is_empty() {
                 save_history(&shared);
@@ -906,13 +906,14 @@ impl Manager {
             let m = shared.meta.lock().unwrap();
             (m.id.clone(), m.agent.clone())
         };
-        if let AgentEvent::TurnEnded { turn_id, outcome, error, timing, .. } = &event {
+        if let AgentEvent::TurnEnded { turn_id, outcome, error, error_code, timing, .. } = &event {
             if outcome == "failed" {
                 let elapsed = timing.as_ref().and_then(|t| t["total_ms"].as_u64()).unwrap_or(0);
+                let code_part = error_code.as_deref().map(|c| format!(" error_code={c}")).unwrap_or_default();
                 crate::daemon_log::warn(
                     "session",
                     format!(
-                        "turn failed: session={session_id} agent={agent} turn={turn_id} elapsed_ms={elapsed} error={}",
+                        "turn failed: session={session_id} agent={agent} turn={turn_id} elapsed_ms={elapsed}{code_part} error={}",
                         error.as_deref().unwrap_or("unknown")
                     ),
                 );
@@ -1190,7 +1191,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                     }
                     Cmd::Abort => {
                         for (turn_id, _) in queue.drain(..) {
-                            emit!(AgentEvent::TurnEnded { turn_id, outcome: "aborted".into(), error: Some("cancelled before start".into()), usage: None, timing: None, text: None });
+                            emit!(AgentEvent::TurnEnded { turn_id, outcome: "aborted".into(), error: Some("cancelled before start".into()), error_code: None, usage: None, timing: None, text: None });
                         }
                         if let Some(r) = current.as_mut() {
                             if r.aborting.is_none() {
@@ -1263,7 +1264,7 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         let error = if shutdown { format!("the {} daemon stopped", crate::brand::get().display_name) } else { "the session was closed".to_string() };
                         let ended = current.take().map(|r| (r.turn_id.clone(), Some(timing(&r)))).into_iter().chain(queue.drain(..).map(|(t, _)| (t, None)));
                         for (turn_id, timing) in ended.collect::<Vec<_>>() {
-                            emit!(AgentEvent::TurnEnded { turn_id, outcome: "aborted".into(), error: Some(error.clone()), usage: None, timing, text: None });
+                            emit!(AgentEvent::TurnEnded { turn_id, outcome: "aborted".into(), error: Some(error.clone()), error_code: None, usage: None, timing, text: None });
                         }
                         if shutdown {
                             save_history(&shared);
@@ -1447,7 +1448,8 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                         if idle {
                             shared.meta.lock().unwrap().status = "idle".into();
                         }
-                        emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, usage, timing: Some(t), text });
+                        let error_code = turn_error_code(&outcome, error.as_deref());
+                        emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, error_code, usage, timing: Some(t), text });
                         if idle {
                             emit!(AgentEvent::Status { status: "idle".into() });
                         }
@@ -1474,7 +1476,8 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                                 ("failed".to_string(), Some(if reason.is_empty() { "agent process exited".to_string() } else { format!("agent process exited: {reason}") }))
                             };
                             let t = timing(&r);
-                        emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, usage: None, timing: Some(t), text: None });
+                            let error_code = turn_error_code(&outcome, error.as_deref());
+                            emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, error_code, usage: None, timing: Some(t), text: None });
                             save_history(&shared);
                         }
                         mgr.set_status(&shared, "suspended");
@@ -1530,7 +1533,8 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                     if let Some(r) = current.take() {
                         let (outcome, error) = if reason.is_empty() { ("aborted".to_string(), None) } else { ("failed".to_string(), Some(reason)) };
                         let t = timing(&r);
-                        emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, usage: None, timing: Some(t), text: None });
+                        let error_code = turn_error_code(&outcome, error.as_deref());
+                        emit!(AgentEvent::TurnEnded { turn_id: r.turn_id, outcome, error, error_code, usage: None, timing: Some(t), text: None });
                         save_history(&shared);
                     }
                     mgr.set_status(&shared, "suspended");
@@ -1600,7 +1604,9 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                     Err(e) => {
                         permit = None;
                         if let Some((turn_id, _)) = queue.pop_front() {
-                            emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(format!("{e:#}")), usage: None, timing: None, text: None });
+                            let err = format!("{e:#}");
+                            let error_code = turn_error_code("failed", Some(&err));
+                            emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(err), error_code, usage: None, timing: None, text: None });
                         } else {
                             let (sid, agent) = {
                                 let m = shared.meta.lock().unwrap();
@@ -1643,7 +1649,9 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
                     })
                 }
                 Err(e) => {
-                    emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(format!("{e:#}")), usage: None, timing: None, text: None });
+                    let err = format!("{e:#}");
+                    let error_code = turn_error_code("failed", Some(&err));
+                    emit!(AgentEvent::TurnEnded { turn_id, outcome: "failed".into(), error: Some(err), error_code, usage: None, timing: None, text: None });
                     save_history(&shared);
                 }
             }
@@ -1653,6 +1661,13 @@ async fn actor(mgr: Arc<Manager>, shared: Arc<Shared>, mut rx: mpsc::UnboundedRe
         }
         shared.meta.lock().unwrap().queued = queue.len();
     }
+}
+
+fn turn_error_code(outcome: &str, error: Option<&str>) -> Option<String> {
+    if outcome != "failed" {
+        return None;
+    }
+    error.and_then(agents::error_class::classify).map(String::from)
 }
 
 fn cancel_approvals(
@@ -1719,7 +1734,7 @@ mod tests {
     fn turns_left_open_by_a_dead_daemon() {
         let ev = |event: AgentEvent| EventEnvelope { session_id: "s".into(), seq: 0, ts: 0, event };
         let user = |t: &str| ev(AgentEvent::UserMessage { turn_id: t.into(), text: "x".into() });
-        let ended = |t: &str| ev(AgentEvent::TurnEnded { turn_id: t.into(), outcome: "completed".into(), error: None, usage: None, timing: None, text: None });
+        let ended = |t: &str| ev(AgentEvent::TurnEnded { turn_id: t.into(), outcome: "completed".into(), error: None, error_code: None, usage: None, timing: None, text: None });
         let history: VecDeque<_> = [
             user("a"),
             ev(AgentEvent::TurnStarted { turn_id: "a".into() }),
