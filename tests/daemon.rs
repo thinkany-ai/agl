@@ -19,6 +19,7 @@ fn daemon(cfg: Config) -> Arc<Daemon> {
         shutdown: tokio::sync::Notify::new(),
         token: "test".into(),
         port: Mutex::new(0),
+        auth_login: Arc::new(agl::agents::auth::AuthLoginManager::default()),
     })
 }
 

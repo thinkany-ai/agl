@@ -21,6 +21,7 @@ fn daemon() -> Arc<Daemon> {
         shutdown: Default::default(),
         token: "test".into(),
         port: Mutex::new(0),
+        auth_login: Arc::new(agl::agents::auth::AuthLoginManager::default()),
     })
 }
 

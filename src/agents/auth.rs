@@ -581,6 +581,7 @@ fn complete_login_success(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_acp_login_task(
     login_id: String,
     agent: String,
@@ -777,6 +778,7 @@ async fn run_acp_login_task(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_login_task(
     login_id: String,
     agent: String,
