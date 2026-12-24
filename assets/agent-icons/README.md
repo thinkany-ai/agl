@@ -12,6 +12,7 @@ agent it drives.
 | `antigravity.svg` | lobe-icons `antigravity-color` |
 | `kimi.svg` | lobe-icons `kimi-color` |
 | `kiro.svg` | lobe-icons `kiro-color` |
+| `trae.svg` | lobe-icons `trae-color` |
 | `opencode.svg` | lobe-icons `opencode` |
 | `grok.svg` | lobe-icons `grok` |
 | `openclaw.svg` | lobe-icons `openclaw-color` |

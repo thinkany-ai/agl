@@ -5,7 +5,7 @@
 //!   approvals, interrupt, model listing);
 //! - `codex`: persistent `codex app-server` JSON-RPC (approvals, steer,
 //!   interrupt, model/list);
-//! - ACP agents (gemini, antigravity, kiro, opencode, kimi, grok, …, plus any
+//! - ACP agents (gemini, antigravity, kiro, trae, opencode, kimi, grok, …, plus any
 //!   custom one):
 //!   persistent JSON-RPC Agent Client Protocol;
 //! - one-shot JSON CLIs (cursor-agent, pi): one process per turn with native
@@ -215,6 +215,7 @@ pub fn registry(cfg: &Config) -> Vec<AgentDef> {
         def("gemini", "Gemini CLI", Acp, &["gemini"], &["--acp"], &[("GEMINI_CLI_TRUST_WORKSPACE", "true")]),
         def("antigravity", "Antigravity", Acp, &["agy"], &["acp"], &[]),
         def("kiro", "Kiro CLI", Acp, &["kiro-cli"], &["acp"], &[]),
+        def("trae", "TRAE CLI", Acp, &["traecli"], &["acp", "serve"], &[]),
         def("opencode", "OpenCode", Acp, &["opencode"], &["acp"], &[]),
         def("kimi", "Kimi Code", Acp, &["kimi"], &["acp"], &[]),
         def("grok", "Grok Build", Acp, &["grok"], &["agent", "stdio"], &[]),
@@ -1699,13 +1700,21 @@ mod tests {
     }
 
     #[test]
+    fn trae_is_an_acp_agent_served_by_traecli() {
+        let trae = find_def(&Config::default(), "trae").unwrap();
+        assert_eq!((trae.name.as_str(), trae.protocol), ("TRAE CLI", Protocol::Acp));
+        assert_eq!(trae.commands, ["traecli"]);
+        assert_eq!(trae.args, ["acp", "serve"]);
+    }
+
+    #[test]
     fn instructions_are_taken_by_the_agents_that_append_them() {
         let reg = registry(&Config::default());
         let takes = |id: &str| reg.iter().find(|d| d.id == id).unwrap().features().iter().any(|f| f == "instructions");
         for id in ["claude", "codex", "pi", "omp", "grok", "antigravity"] {
             assert!(takes(id), "{id}");
         }
-        for id in ["gemini", "opencode", "kimi", "hermes", "openclaw", "droid", "cursor"] {
+        for id in ["gemini", "opencode", "kimi", "hermes", "openclaw", "droid", "cursor", "trae"] {
             assert!(!takes(id), "{id}");
         }
     }

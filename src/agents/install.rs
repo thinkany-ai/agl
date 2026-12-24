@@ -85,6 +85,15 @@ fn meta(id: &str) -> Meta {
             latest: Some(Json("https://prod.download.cli.kiro.dev/stable/latest/manifest.json")),
             ..Meta::default()
         },
+        "trae" => Meta {
+            // TRAE CLI (docs.trae.cn; trae.cn serves the scripts). Re-running
+            // the installer is how it updates; it publishes no version agl
+            // can read.
+            guide: Some("https://docs.trae.cn/cli_get-started-with-trae-cli"),
+            installer: Some(r#"sh -c "$(curl -fsSL https://trae.cn/trae-cli/install.sh)""#),
+            installer_windows: Some("Invoke-RestMethod https://trae.cn/trae-cli/install.ps1 | Invoke-Expression"),
+            ..Meta::default()
+        },
         "opencode" => Meta {
             apps: &["OpenCode.app"],
             package: Some("opencode-ai"),
@@ -478,6 +487,14 @@ mod tests {
     fn missing_agents_get_an_install_command() {
         assert_eq!(plan("claude", None, None, false).install_command.as_deref(), Some("curl -fsSL https://claude.ai/install.sh | bash"));
         assert_eq!(plan("openclaw", None, None, false).install_command.as_deref(), Some("npm install -g openclaw@latest"));
+        assert_eq!(
+            plan("trae", None, None, false).install_command.as_deref(),
+            Some(r#"sh -c "$(curl -fsSL https://trae.cn/trae-cli/install.sh)""#)
+        );
+        assert_eq!(
+            plan("trae", None, None, true).install_command.as_deref(),
+            Some("Invoke-RestMethod https://trae.cn/trae-cli/install.ps1 | Invoke-Expression")
+        );
         assert_eq!(install_info("goose", None), None);
     }
 
